@@ -63,6 +63,9 @@ ALLOWED_METHODS = {
 DEFAULT_INTERVAL_S = 3600
 MIN_INTERVAL_S = 60
 NOT_LINKED_SLEEP_S = 300
+# After a failed iteration: 60s, 120s, 240s... capped at 15 minutes.
+BACKOFF_BASE_S = 60
+BACKOFF_MAX_S = 900
 
 
 class CallError(Exception):
@@ -133,10 +136,12 @@ class Dfx:
             cmd += ["--argument-file", str(arg_file), canister, method, "--output", "json"]
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
         if proc.returncode != 0:
-            err = proc.stderr.strip()[-600:]
+            err = proc.stderr.strip()
             if secret:
+                # Redact the whole message first: truncating first could cut the
+                # secret in half and leave the kept half unredacted.
                 err = err.replace(secret, "<redacted>")
-            raise CallError(f"{method} failed: {err}")
+            raise CallError(f"{method} failed: {err[-600:]}")
         return json.loads(proc.stdout)
 
 
@@ -254,46 +259,66 @@ class Bot:
                 + (f" ({ids})" if ids else "")
                 + ". Would answer in thread; nothing was posted.")
 
-    def run(self, once: bool = False) -> None:
-        self.load_state()
-        while True:
-            ci = self.check_in()
-            if not ci.get("ok"):
-                self.log(f"Not checked in: {ci.get('message', '')}")
-                if once:
-                    return
-                self.sleep(NOT_LINKED_SLEEP_S)
-                continue
-            spec = first(ci.get("spec", [])) or {}
-            interval = parse_schedule(spec.get("schedule", ""))
-            if spec.get("paused"):
-                self.log("Paused in Open Agents; sleeping.")
-                if once:
-                    return
-                self.sleep(min(interval, 900))
-                continue
-            begin = self.call(OPEN_AGENTS, "agentBeginTurn")
-            if not begin.get("ok"):
-                self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
-                if once:
-                    return
-                self.sleep(interval)
-                continue
+    def iteration(self) -> int:
+        """Check in and, unless paused, take one turn. Returns seconds to sleep.
+
+        Raises on a failed canister call outside the turn itself; `run` backs off.
+        """
+        ci = self.check_in()
+        if not ci.get("ok"):
+            self.log(f"Not checked in: {ci.get('message', '')}")
+            return NOT_LINKED_SLEEP_S
+        spec = first(ci.get("spec", [])) or {}
+        interval = parse_schedule(spec.get("schedule", ""))
+        if spec.get("paused"):
+            self.log("Paused in Open Agents; sleeping.")
+            return min(interval, 900)
+        begin = self.call(OPEN_AGENTS, "agentBeginTurn")
+        if not begin.get("ok"):
+            self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
+            return interval
+        # The mentions cursor is committed only once the turn is journaled: if
+        # journaling fails, the next turn sees the same mentions again.
+        before = dict(self.state)
+        try:
             try:
                 note = self.turn()
-                self.save_state()
                 kind = "dry-run"
             except Exception as exc:  # report, never crash the loop
+                self.state = before
                 note = f"turn failed: {str(exc)[:300]}"
                 kind = "error"
-            self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
+            try:
+                self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
+            except Exception:
+                self.state = before
+                raise
+            self.save_state()
             self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
+        finally:
+            # A begun turn is always ended, so Open Agents schedules the next one.
             next_ns = self.now_ns() + interval * 1_000_000_000
-            self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
-            self.log(note)
+            try:
+                self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
+            except Exception as exc:
+                self.log(f"Could not end the turn: {str(exc)[:300]}")
+        self.log(note)
+        return interval
+
+    def run(self, once: bool = False) -> None:
+        self.load_state()
+        failures = 0
+        while True:
+            try:
+                delay = self.iteration()
+                failures = 0
+            except Exception as exc:  # a transient failure must not stop the runner
+                failures += 1
+                delay = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+                self.log(f"Iteration failed ({failures} in a row), retrying in {delay}s: {str(exc)[:300]}")
             if once:
                 return
-            self.sleep(interval)
+            self.sleep(delay)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -322,11 +347,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def ensure_identity(name: str) -> None:
     """Create the bot's dfx identity if it does not exist. Never touches the default."""
-    listed = subprocess.run(["dfx", "identity", "list"], capture_output=True, text=True, check=True)
+    listed = subprocess.run([DFX, "identity", "list"], capture_output=True, text=True, check=True)
     names = {line.strip().rstrip(" *") for line in listed.stdout.splitlines()}
     if name not in names:
-        subprocess.run(["dfx", "identity", "new", name, "--storage-mode", "plaintext"], check=True)
-    principal = subprocess.run(["dfx", "identity", "get-principal", "--identity", name],
+        subprocess.run([DFX, "identity", "new", name, "--storage-mode", "plaintext"], check=True)
+    principal = subprocess.run([DFX, "identity", "get-principal", "--identity", name],
                                capture_output=True, text=True, check=True).stdout.strip()
     print(f"Bot key: dfx identity '{name}', principal {principal}")
 

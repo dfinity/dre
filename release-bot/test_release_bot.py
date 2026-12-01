@@ -103,6 +103,25 @@ class DfxTest(unittest.TestCase):
                 Dfx("release-bot").call(OPEN_TEAM, "redeemInviteCode", '("SECRET-123")', secret="SECRET-123")
         self.assertNotIn("SECRET-123", str(ctx.exception))
 
+    def test_secret_is_redacted_even_where_truncation_would_cut_it(self) -> None:
+        secret = "ONBOARD-0123456789"
+        # The secret straddles the 600-character cut: truncating first would keep its tail.
+        failed = mock.Mock(returncode=1, stderr=secret + "y" * 590, stdout="")
+        with mock.patch("subprocess.run", return_value=failed):
+            with self.assertRaises(CallError) as ctx:
+                Dfx("release-bot").call(OPEN_AGENTS, "linkAgent", f'("{secret}")', secret=secret)
+        self.assertNotIn("0123456789", str(ctx.exception))
+
+    def test_setup_identity_commands_use_configured_dfx(self) -> None:
+        listed = mock.Mock(returncode=0, stdout="default\nrelease-bot *\n", stderr="")
+        with mock.patch.object(release_bot, "DFX", "/opt/dfx/bin/dfx"), \
+                mock.patch("subprocess.run", return_value=listed) as run, \
+                mock.patch("builtins.print"):
+            release_bot.ensure_identity("release-bot")
+        self.assertTrue(run.call_args_list)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][0], "/opt/dfx/bin/dfx")
+
     def test_uses_configured_dfx_and_identity(self) -> None:
         ok = mock.Mock(returncode=0, stderr="", stdout='{"ok": true}')
         with mock.patch.object(release_bot, "DFX", "/usr/local/bin/dfx"), \
@@ -190,6 +209,63 @@ class RunTest(unittest.TestCase):
         journal = [args for _, m, args in fake.calls if m == "journalAppend"][0]
         self.assertIn('"error"', journal)
         self.assertIn("turn failed", journal)
+
+
+class FailureTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_journal_failure_keeps_cursor_and_still_ends_turn(self) -> None:
+        mentions: list[dict[str, Any]] = [{"id": "MSG-9", "createdAt": 5000}]
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions)
+
+        def journal_down(_args: str) -> Any:
+            raise CallError("journalAppend failed: timeout")
+
+        answers[(OPEN_AGENTS, "journalAppend")] = journal_down
+        state_file = self.dir / "state.json"
+        state_file.write_text('{"mentionsSinceNs": 1000}')
+        bot, fake, logs = make_bot(answers, self.dir)
+        bot.run(once=True)  # must not raise
+        # Neither memory nor disk moved past the mention that was never journaled.
+        self.assertEqual(bot.state["mentionsSinceNs"], 1000)
+        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        self.assertEqual(fake.methods()[-1], "agentEndTurn")
+        self.assertIn("retrying in 60s", logs[-1])
+
+    def test_heartbeat_failure_still_ends_turn(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""})
+
+        def heartbeat_down(_args: str) -> Any:
+            raise CallError("agentHeartbeat failed")
+
+        answers[(OPEN_AGENTS, "agentHeartbeat")] = heartbeat_down
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.run(once=True)
+        self.assertEqual(fake.methods()[-1], "agentEndTurn")
+
+    def test_failures_back_off_and_the_loop_keeps_going(self) -> None:
+        def check_in_down(_args: str) -> Any:
+            raise CallError("agentCheckIn failed: network")
+
+        answers = loop_answers({}, check_in={})
+        answers[(OPEN_AGENTS, "agentCheckIn")] = check_in_down
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 6:
+                raise KeyboardInterrupt  # stop the endless loop
+
+        fake = FakeCanisters(answers)
+        bot = Bot(call=fake, sleep=sleep, log=lambda _m: None, state_file=self.dir / "state.json")
+        with self.assertRaises(KeyboardInterrupt):
+            bot.run()
+        self.assertEqual(sleeps, [60, 120, 240, 480, 900, 900])
 
 
 class SetupTest(unittest.TestCase):
