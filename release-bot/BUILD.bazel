@@ -26,10 +26,14 @@ py_test(
 )
 
 # dfx goes in its own layer at /usr/local/bin/dfx, so a change to the
-# bot's code does not re-upload the ~100 MB binary.
+# bot's code does not re-upload the ~100 MB binary. The build matches the
+# image's architecture (//images:ubuntu_24_04 is built for amd64 and arm64).
 copy_file(
     name = "dfx_bin",
-    src = "@dfx_linux//:dfx",
+    src = select({
+        "@platforms//cpu:x86_64": "@dfx_linux_x86_64//:dfx",
+        "@platforms//cpu:arm64": "@dfx_linux_arm64//:dfx",
+    }),
     out = "dfx_bin/dfx",
     is_executable = True,
 )
