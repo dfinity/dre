@@ -289,7 +289,9 @@ class Bot:
                 note = f"turn failed: {str(exc)[:300]}"
                 kind = "error"
             try:
-                self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
+                appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
+                if not appended.get("ok"):
+                    raise CallError(f"journalAppend refused: {appended.get('message', '')}")
             except Exception:
                 self.state = before
                 raise

@@ -237,6 +237,20 @@ class FailureTest(unittest.TestCase):
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
         self.assertIn("retrying in 60s", logs[-1])
 
+    def test_refused_journal_append_keeps_cursor(self) -> None:
+        mentions: list[dict[str, Any]] = [{"id": "MSG-9", "createdAt": 5000}]
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions)
+        answers[(OPEN_AGENTS, "journalAppend")] = {"ok": False, "message": "append refused"}
+        state_file = self.dir / "state.json"
+        state_file.write_text('{"mentionsSinceNs": 1000}')
+        bot, fake, logs = make_bot(answers, self.dir)
+        bot.run(once=True)
+        self.assertEqual(bot.state["mentionsSinceNs"], 1000)
+        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        self.assertNotIn("agentHeartbeat", fake.methods())
+        self.assertEqual(fake.methods()[-1], "agentEndTurn")
+        self.assertIn("journalAppend refused", logs[-1])
+
     def test_heartbeat_failure_still_ends_turn(self) -> None:
         answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""})
 
