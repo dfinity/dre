@@ -1,0 +1,71 @@
+load("@aspect_bazel_lib//lib:copy_file.bzl", "copy_file")
+load("@aspect_bazel_lib//lib:tar.bzl", "mtree_mutate", "mtree_spec", "tar")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("@//tools/python:py_oci_image.bzl", "py_oci_image")
+
+py_library(
+    name = "release_bot_lib",
+    srcs = ["release_bot.py"],
+    imports = ["."],
+    tags = ["typecheck"],
+)
+
+py_binary(
+    name = "release-bot",
+    main = "release_bot.py",
+    srcs = ["release_bot.py"],
+    tags = ["typecheck"],
+)
+
+py_test(
+    name = "release_bot_test",
+    srcs = ["test_release_bot.py"],
+    main = "test_release_bot.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+# dfx goes in its own layer at /usr/local/bin/dfx, so a change to the
+# bot's code does not re-upload the ~100 MB binary.
+copy_file(
+    name = "dfx_bin",
+    src = "@dfx_linux//:dfx",
+    out = "dfx_bin/dfx",
+    is_executable = True,
+)
+
+mtree_spec(
+    name = "dfx_mtree_spec",
+    srcs = [":dfx_bin"],
+)
+
+# An executable's mtree also lists its runfiles, which would put a second
+# copy of dfx in the layer. Keep only the binary itself.
+genrule(
+    name = "dfx_mtree_without_runfiles",
+    srcs = [":dfx_mtree_spec"],
+    outs = ["dfx_mtree_without_runfiles.spec"],
+    cmd = "grep -v '\\.runfiles' $< >$@",
+)
+
+mtree_mutate(
+    name = "dfx_mtree",
+    mtree = ":dfx_mtree_without_runfiles",
+    strip_prefix = "release-bot/dfx_bin",
+    package_dir = "usr/local/bin",
+)
+
+tar(
+    name = "dfx_layer",
+    srcs = [":dfx_bin"],
+    mtree = ":dfx_mtree",
+)
+
+# Published by the main workflow as ghcr.io/dfinity/dre/release-bot:<commit>.
+# Runs as /release-bot/release-bot; see README.md for the container setup.
+py_oci_image(
+    name = "oci_image",
+    base = "//images:ubuntu_24_04",
+    binary = ":release-bot",
+    tars = [":dfx_layer"],
+)

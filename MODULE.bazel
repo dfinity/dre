@@ -166,6 +166,16 @@ http_archive(
     build_file = "@//3rdparty:BUILD.codeowners.bazel",
 )
 
+# dfx for the release bot's container image (//release-bot:oci_image).
+# sha256 matches the .sha256 file published with the release.
+http_archive(
+    name = "dfx_linux",
+    sha256 = "c6edbc34477e9b6e1f4f3a82d5f63b76c9bbe9ba76b917fbb4b15b151fbf978d",
+    strip_prefix = "dfx-x86_64-unknown-linux-gnu",
+    url = "https://github.com/dfinity/sdk/releases/download/0.29.2/dfx-x86_64-unknown-linux-gnu.tar.gz",
+    build_file = "@//3rdparty:BUILD.dfx.bazel",
+)
+
 IC_REPO_VERSION = "89cc1c20223532c900b94de5bc6bd8cbde278797"
 
 http_archive(
