@@ -63,6 +63,8 @@ ALLOWED_METHODS = {
 DEFAULT_INTERVAL_S = 3600
 MIN_INTERVAL_S = 60
 NOT_LINKED_SLEEP_S = 300
+# Open Messaging caps a listMentions page at 50.
+MENTIONS_PAGE = 50
 # After a failed iteration: 60s, 120s, 240s... capped at 15 minutes.
 BACKOFF_BASE_S = 60
 BACKOFF_MAX_S = 900
@@ -250,14 +252,22 @@ class Bot:
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
         since = to_int(self.state.get("mentionsSinceNs", 0))
-        rows = self.call(OPEN_MESSAGING, "listMentions", f"({since} : int, 50 : nat)", query=True)
+        rows = self.call(OPEN_MESSAGING, "listMentions",
+                         f"({since} : int, {MENTIONS_PAGE} : nat)", query=True)
         new = [r for r in rows if to_int(r.get("createdAt", 0)) > since]
         if new:
             self.state["mentionsSinceNs"] = max(to_int(r["createdAt"]) for r in new)
         ids = ", ".join(r.get("id", "?") for r in new[:10])
-        return (f"dry-run: {len(new)} new mention(s)"
+        note = (f"dry-run: {len(new)} new mention(s)"
                 + (f" ({ids})" if ids else "")
                 + ". Would answer in thread; nothing was posted.")
+        # listMentions returns only the NEWEST mentions after the cursor, one
+        # page at most, and cannot page back. A full page may hide older ones
+        # that the cursor now moves past: say so in the journal.
+        if len(rows) >= MENTIONS_PAGE:
+            note += (f" The page was full ({len(rows)}): mentions older than these"
+                     " may not have been listed.")
+        return note
 
     def iteration(self) -> int:
         """Check in and, unless paused, take one turn. Returns seconds to sleep.
@@ -296,12 +306,16 @@ class Bot:
                 self.state = before
                 raise
             self.save_state()
-            self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
+            beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
+            if not beat.get("ok"):
+                self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
         finally:
             # A begun turn is always ended, so Open Agents schedules the next one.
             next_ns = self.now_ns() + interval * 1_000_000_000
             try:
-                self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
+                ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
+                if not ended.get("ok"):
+                    self.log(f"Open Agents refused to end the turn: {ended.get('message', '')}")
             except Exception as exc:
                 self.log(f"Could not end the turn: {str(exc)[:300]}")
         self.log(note)

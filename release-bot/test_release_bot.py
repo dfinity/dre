@@ -160,6 +160,20 @@ class TurnTest(unittest.TestCase):
         self.assertNotIn("hello", note)
         self.assertEqual(bot.state["mentionsSinceNs"], 3000)
 
+    def test_full_page_is_flagged_in_the_journal(self) -> None:
+        mentions: list[dict[str, Any]] = [{"id": f"MSG-{i}", "createdAt": 1000 + i}
+                                          for i in range(release_bot.MENTIONS_PAGE)]
+        bot, _, _ = make_bot(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions),
+                             self.dir)
+        note = bot.turn()
+        self.assertIn("page was full", note)
+
+    def test_partial_page_is_not_flagged(self) -> None:
+        mentions: list[dict[str, Any]] = [{"id": "MSG-1", "createdAt": 2000}]
+        bot, _, _ = make_bot(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions),
+                             self.dir)
+        self.assertNotIn("page was full", bot.turn())
+
     def test_old_mentions_are_not_counted_again(self) -> None:
         mentions = [{"id": "MSG-1", "createdAt": 2000}]
         bot, _, _ = make_bot(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions),
@@ -261,6 +275,15 @@ class FailureTest(unittest.TestCase):
         bot, fake, _ = make_bot(answers, self.dir)
         bot.run(once=True)
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
+
+    def test_refused_heartbeat_and_end_turn_are_logged(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""})
+        answers[(OPEN_AGENTS, "agentHeartbeat")] = {"ok": False, "message": "budget spent"}
+        answers[(OPEN_AGENTS, "agentEndTurn")] = {"ok": False, "message": "no open turn"}
+        bot, _, logs = make_bot(answers, self.dir)
+        bot.run(once=True)
+        self.assertTrue(any("refused the heartbeat: budget spent" in m for m in logs))
+        self.assertTrue(any("refused to end the turn: no open turn" in m for m in logs))
 
     def test_failures_back_off_and_the_loop_keeps_going(self) -> None:
         def check_in_down(_args: str) -> Any:
