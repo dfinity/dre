@@ -41,6 +41,9 @@ EXPECTED_MEMBER = os.environ.get("RELEASE_BOT_MEMBER", "A-0236381470000002")
 IDENTITY = os.environ.get("RELEASE_BOT_IDENTITY", "release-bot")
 # The container image ships dfx at /usr/local/bin/dfx; locally it is on PATH.
 DFX = os.environ.get("RELEASE_BOT_DFX", "dfx")
+# The only channel the bot works in: Open Messaging #eng-release. Messages from
+# anywhere else (its DMs, channels it is invited to later) are ignored.
+RELEASE_CHANNEL = os.environ.get("RELEASE_BOT_CHANNEL", "CH-0465")
 STATE_FILE = Path(
     os.environ.get("RELEASE_BOT_STATE", Path.home() / ".config/release-bot/state.json")
 )
@@ -254,12 +257,16 @@ class Bot:
         since = to_int(self.state.get("mentionsSinceNs", 0))
         rows = self.call(OPEN_MESSAGING, "listMentions",
                          f"({since} : int, {MENTIONS_PAGE} : nat)", query=True)
-        new = [r for r in rows if to_int(r.get("createdAt", 0)) > since]
-        if new:
-            self.state["mentionsSinceNs"] = max(to_int(r["createdAt"]) for r in new)
+        fresh = [r for r in rows if to_int(r.get("createdAt", 0)) > since]
+        if fresh:
+            # The cursor covers ignored mentions too: they are never processed.
+            self.state["mentionsSinceNs"] = max(to_int(r["createdAt"]) for r in fresh)
+        new = [r for r in fresh if r.get("channelId") == RELEASE_CHANNEL]
+        ignored = len(fresh) - len(new)
         ids = ", ".join(r.get("id", "?") for r in new[:10])
-        note = (f"dry-run: {len(new)} new mention(s)"
+        note = (f"dry-run: {len(new)} new mention(s) in {RELEASE_CHANNEL}"
                 + (f" ({ids})" if ids else "")
+                + (f"; {ignored} elsewhere ignored" if ignored else "")
                 + ". Would answer in thread; nothing was posted.")
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
@@ -293,7 +300,7 @@ class Bot:
         try:
             try:
                 note = self.turn()
-                kind = "dry-run"
+                kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
             except Exception as exc:  # report, never crash the loop
                 self.state = before
                 note = f"turn failed: {str(exc)[:300]}"

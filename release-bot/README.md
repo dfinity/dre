@@ -35,6 +35,7 @@ Environment variables:
 | `RELEASE_BOT_DFX` | `dfx` | dfx binary |
 | `RELEASE_BOT_STATE` | `~/.config/release-bot/state.json` | the mentions cursor |
 | `RELEASE_BOT_MEMBER` | `A-0236381470000002` | the member id `setup` expects |
+| `RELEASE_BOT_CHANNEL` | `CH-0465` (`#eng-release`) | the only channel whose messages are processed; mentions anywhere else, DMs included, are ignored |
 
 ## Container
 
