@@ -84,7 +84,23 @@ BACKOFF_MAX_S = 900
 
 
 class CallError(Exception):
-    pass
+    """A failed or refused canister call.
+
+    str(error) is the full detail, which may include dfx's stderr and so parts of
+    a response: it goes to the runner's own log only. `safe` says which call
+    failed and how, with no response data: it is what may go in the journal.
+    """
+
+    def __init__(self, message: str, safe: str | None = None) -> None:
+        super().__init__(message)
+        self.safe = safe if safe is not None else message
+
+
+def journal_reason(exc: Exception) -> str:
+    """What the journal may say about a failure: never message text."""
+    if isinstance(exc, CallError):
+        return exc.safe[:200]
+    return type(exc).__name__
 
 
 def candid_text(value: str) -> str:
@@ -161,7 +177,8 @@ class Dfx:
                 # Redact the whole message first: truncating first could cut the
                 # secret in half and leave the kept half unredacted.
                 err = err.replace(secret, "<redacted>")
-            raise CallError(f"{method} failed: {err[-600:]}")
+            raise CallError(f"{method} failed: {err[-600:]}",
+                            safe=f"{method} failed (dfx exited {proc.returncode})")
         return json.loads(proc.stdout)
 
 
@@ -357,7 +374,9 @@ class Bot:
                 kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
             except Exception as exc:  # report, never crash the loop
                 self.state = dict(self.committed)
-                note = f"turn failed: {str(exc)[:300]}"
+                # Full detail in the runner's own log; the journal gets no response data.
+                self.log(f"Turn failed: {str(exc)[:300]}")
+                note = f"turn failed: {journal_reason(exc)}"
                 kind = "error"
             try:
                 appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")

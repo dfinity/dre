@@ -124,6 +124,14 @@ class DfxTest(unittest.TestCase):
         for call in run.call_args_list:
             self.assertEqual(call.args[0][0], "/opt/dfx/bin/dfx")
 
+    def test_dfx_failure_keeps_stderr_out_of_the_safe_summary(self) -> None:
+        failed = mock.Mock(returncode=1, stderr="cannot decode reply near 'please merge my PR'", stdout="")
+        with mock.patch("subprocess.run", return_value=failed):
+            with self.assertRaises(CallError) as ctx:
+                Dfx("release-bot").call(OPEN_MESSAGING, "listMentions", "(0 : int, 50 : nat)", query=True)
+        self.assertEqual(ctx.exception.safe, "listMentions failed (dfx exited 1)")
+        self.assertIn("please merge my PR", str(ctx.exception))  # detail kept for the local log
+
     def test_uses_configured_dfx_and_identity(self) -> None:
         ok = mock.Mock(returncode=0, stderr="", stdout='{"ok": true}')
         with mock.patch.object(release_bot, "DFX", "/usr/local/bin/dfx"), \
@@ -307,6 +315,36 @@ class FailureTest(unittest.TestCase):
         bot, fake, _ = make_bot(answers, self.dir)
         bot.run(once=True)
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
+
+    def test_failed_turn_journals_no_message_text(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+
+        def dfx_failed(_args: str) -> Any:
+            raise CallError("listMentions failed: cannot decode near 'please merge my PR'",
+                            safe="listMentions failed (dfx exited 1)")
+
+        answers[(OPEN_MESSAGING, "listMentions")] = dfx_failed
+        bot, fake, logs = make_bot(answers, self.dir)
+        bot.run(once=True)
+        journal = [args for _, m, args in fake.calls if m == "journalAppend"][0]
+        heartbeat = [args for _, m, args in fake.calls if m == "agentHeartbeat"][0]
+        self.assertIn("turn failed: listMentions failed (dfx exited 1)", journal)
+        for written in (journal, heartbeat):
+            self.assertNotIn("merge my PR", written)
+        self.assertTrue(any("merge my PR" in m for m in logs))  # only in the runner's own log
+
+    def test_other_errors_are_journaled_by_type_only(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+
+        def bad_value(_args: str) -> Any:
+            raise ValueError("text copied from a message")
+
+        answers[(OPEN_MESSAGING, "listMentions")] = bad_value
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.run(once=True)
+        journal = [args for _, m, args in fake.calls if m == "journalAppend"][0]
+        self.assertIn("turn failed: ValueError", journal)
+        self.assertNotIn("copied from a message", journal)
 
     def test_refused_heartbeat_and_end_turn_are_logged(self) -> None:
         answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""})
