@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(message_groups.len(), 1);
         let msg1 = &message_groups[0];
         assert_eq!(slack_channel(msg1), INTERNAL_CHANNEL);
-        assert_eq!(msg1.proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(msg1.proposer_mention, "<@UM8000342>");
         assert_eq!(msg1.motivation, "summary".to_string());
     }
 
@@ -387,10 +387,10 @@ mod tests {
         let message_groups = MessageGroups::try_from(proposals).unwrap().message_groups;
         assert_eq!(message_groups.len(), 2);
         assert_eq!(slack_channel(&message_groups[0]), INTERNAL_CHANNEL);
-        assert_eq!(message_groups[0].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[0].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[0].motivation, "summary 1".to_string());
         assert_eq!(slack_channel(&message_groups[1]), INTERNAL_CHANNEL);
-        assert_eq!(message_groups[1].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[1].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[1].motivation, "summary 2".to_string());
     }
 
@@ -404,10 +404,10 @@ mod tests {
         let message_groups = MessageGroups::try_from(proposals).unwrap().message_groups;
         assert_eq!(message_groups.len(), 2);
         assert_eq!(slack_channel(&message_groups[0]), INTERNAL_CHANNEL);
-        assert_eq!(message_groups[0].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[0].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[0].motivation, "summary 1".to_string());
         assert_eq!(slack_channel(&message_groups[1]), EXTERNAL_CHANNEL);
-        assert_eq!(message_groups[1].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[1].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[1].motivation, "summary 1".to_string());
     }
 
@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(message_groups.len(), 2);
         assert_eq!(slack_channel(&message_groups[0]), INTERNAL_CHANNEL);
         assert_eq!(message_groups[0].alert_mention, TRUSTED_NEURONS_TAG);
-        assert_eq!(message_groups[0].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[0].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[0].motivation, "summary 1".to_string());
         assert_eq!(slack_channel(&message_groups[1]), INTERNAL_CHANNEL);
         assert_eq!(message_groups[1].alert_mention, RELEASE_TEAM_TAG);
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(message_groups.len(), 1);
         assert_eq!(slack_channel(&message_groups[0]), INTERNAL_CHANNEL);
         assert_eq!(message_groups[0].alert_mention, format!("{}{}", TRUSTED_NEURONS_TAG, DEVREL_TAG));
-        assert_eq!(message_groups[0].proposer_mention, "<@U04CMGD6XDH>");
+        assert_eq!(message_groups[0].proposer_mention, "<@UM8000342>");
         assert_eq!(message_groups[0].motivation, "summary 1".to_string());
     }
 
