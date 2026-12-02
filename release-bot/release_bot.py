@@ -69,7 +69,8 @@ ALLOWED_METHODS = {
     (OPEN_AGENTS, "agentEndTurn"),
     (OPEN_MESSAGING, "myAccess"),
     (OPEN_MESSAGING, "listMentions"),
-    # Only ever called by Bot.reply: a thread reply in RELEASE_CHANNEL.
+    # Only ever called by Bot.reply: check the thread, then reply in RELEASE_CHANNEL.
+    (OPEN_MESSAGING, "listThread"),
     (OPEN_MESSAGING, "postMessage"),
 }
 
@@ -314,15 +315,25 @@ class Bot:
             self.state["handledAtCursor"] = []
         self.state["handledAtCursor"] = [*self.state["handledAtCursor"], mention.get("id", "?")]
 
-    def reply(self, mention: dict[str, Any]) -> None:
-        """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one."""
+    def reply(self, mention: dict[str, Any]) -> bool:
+        """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one.
+
+        Returns False, posting nothing, when the thread already has a reply from
+        the bot after the mention: a reply that went out just before the runner
+        died, before its state was saved.
+        """
         # Threads are one level deep: a reply goes to the thread's root.
         root = mention.get("replyTo") or mention["id"]
+        at = to_int(mention["createdAt"])
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root)})", query=True)
+        if any(m.get("author") == EXPECTED_MEMBER and to_int(m.get("createdAt", 0)) > at for m in thread):
+            return False
         args = (f"({candid_text(RELEASE_CHANNEL)}, {candid_text(REPLY_TEXT)}, "
                 f"{candid_text(root)}, vec {{}}, \"\")")
         res = self.call(OPEN_MESSAGING, "postMessage", args)
         if not res.get("ok"):
             raise CallError(f"postMessage refused: {res.get('message', '')}")
+        return True
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
@@ -355,7 +366,7 @@ class Bot:
         fresh = sorted((r for r in rows if due(r)),
                        key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
         handled: list[str] = []
-        ignored = skipped = left = 0
+        ignored = skipped = left = already = 0
         for i, r in enumerate(fresh):
             if r.get("channelId") != RELEASE_CHANNEL:
                 ignored += 1  # DMs and any other channel: never processed
@@ -365,8 +376,10 @@ class Bot:
                 if len(handled) >= MAX_REPLIES_PER_TURN:
                     left = len(fresh) - i  # the cursor stops here: next turn takes them
                     break
-                self.reply(r)
-                handled.append(r.get("id", "?"))
+                if self.reply(r):
+                    handled.append(r.get("id", "?"))
+                else:
+                    already += 1
                 self.mark_handled(r)
                 # The reply is out: commit now, so it is never sent twice.
                 self.save_state()
@@ -381,6 +394,7 @@ class Bot:
         else:
             note = f"dry-run: {len(handled)} new mention(s) in {RELEASE_CHANNEL}"
         note += ((f" ({ids})" if ids else "")
+                 + (f"; {already} already answered in their thread" if already else "")
                  + (f"; {skipped} from agents or integrations skipped" if skipped else "")
                  + (f"; {ignored} elsewhere ignored" if ignored else "")
                  + (f"; {left} left for the next turn" if left else ""))

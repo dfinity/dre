@@ -64,6 +64,7 @@ def loop_answers(access: dict[str, Any], mentions: list[dict[str, Any]] | None =
         (OPEN_AGENTS, "agentEndTurn"): {"ok": True},
         (OPEN_MESSAGING, "myAccess"): access,
         (OPEN_MESSAGING, "listMentions"): mentions or [],
+        (OPEN_MESSAGING, "listThread"): [],
         (OPEN_MESSAGING, "postMessage"): {"ok": True, "id": "MSG-REPLY", "message": ""},
     }
 
@@ -482,6 +483,48 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(self.posts(fake3), [])
         answered = [a for f in (fake, fake2) for a in self.posts(f)]
         self.assertEqual(len(answered), 7)
+
+    def test_skips_a_mention_whose_thread_already_has_its_reply(self) -> None:
+        answers = self.answers([person_mention(1)])
+        answers[(OPEN_MESSAGING, "listThread")] = [
+            {"id": "MSG-1", "author": "M-8000342", "createdAt": 1001},
+            {"id": "MSG-R", "author": EXPECTED_MEMBER, "createdAt": 1050, "replyTo": "MSG-1"},
+        ]
+        bot, fake, _ = make_bot(answers, self.dir)
+        note = bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertIn("1 already answered in their thread", note)
+        self.assertEqual(json.loads((self.dir / "state.json").read_text()),
+                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"]})
+
+    def test_an_older_bot_message_in_the_thread_does_not_count(self) -> None:
+        answers = self.answers([person_mention(1, replyTo="MSG-ROOT")])
+        answers[(OPEN_MESSAGING, "listThread")] = [
+            {"id": "MSG-OLD", "author": EXPECTED_MEMBER, "createdAt": 900, "replyTo": "MSG-ROOT"}]
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.turn()
+        self.assertEqual(len(self.posts(fake)), 1)
+
+    def test_no_duplicate_after_a_crash_between_posting_and_saving(self) -> None:
+        thread: list[dict[str, Any]] = []
+        answers = self.answers([person_mention(1)])
+        answers[(OPEN_MESSAGING, "listThread")] = lambda _args: list(thread)
+
+        def post(_args: str) -> Any:
+            thread.append({"id": "MSG-R", "author": EXPECTED_MEMBER, "createdAt": 5000})
+            return {"ok": True, "id": "MSG-R", "message": ""}
+
+        answers[(OPEN_MESSAGING, "postMessage")] = post
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.load_state()
+        with mock.patch.object(Bot, "save_state", side_effect=OSError("killed")):
+            with self.assertRaises(OSError):
+                bot.turn()  # the reply went out, the state did not
+        self.assertEqual(len(self.posts(fake)), 1)
+        self.assertFalse((self.dir / "state.json").exists())
+        bot2, fake2, _ = make_bot(answers, self.dir)  # the runner restarts
+        bot2.run(once=True)
+        self.assertEqual(self.posts(fake2), [])
 
     def test_state_without_ids_treats_the_cursor_timestamp_as_done(self) -> None:
         (self.dir / "state.json").write_text('{"mentionsSinceNs": 1001}')
