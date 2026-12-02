@@ -30,10 +30,18 @@ def ns(when: dt.datetime) -> int:
 class FakeGitHub(weekly.GitHub):
     """GitHub answers from a table of API paths; records the paths asked for."""
 
-    def __init__(self, responses: dict[str, Any]):
-        super().__init__(token="")
+    def __init__(self, responses: dict[str, Any], git: str | None = None):
+        super().__init__(token="", ls_remote=self.fake_ls_remote)
         self.responses = responses
         self.paths: list[str] = []
+        self.git = git  # None: as if git were missing, so the API is used
+        self.git_calls: list[str] = []
+
+    def fake_ls_remote(self, url: str, pattern: str) -> str:
+        self.git_calls.append(pattern)
+        if self.git is None:
+            raise FileNotFoundError("git")
+        return self.git
 
     def get(self, path: str) -> Any:
         self.paths.append(path)
@@ -85,6 +93,23 @@ class GitHubTest(unittest.TestCase):
                                 {"ref": f"refs/heads/{RC}"}]})
         self.assertEqual(gh.rc_branch(THU), RC)
         self.assertIsNone(FakeGitHub({REFS: []}).rc_branch(THU))
+
+    def test_rc_branch_comes_from_git_without_the_api(self) -> None:
+        gh = FakeGitHub({}, git=("aaa\trefs/heads/rc--2026-12-03_09-00\n"
+                                 f"bbb\trefs/heads/{RC}\n"))
+        self.assertEqual(gh.rc_branch(THU), RC)
+        self.assertEqual(gh.git_calls, ["rc--2026-12-03_*"])
+        self.assertEqual(gh.paths, [])
+
+    def test_rc_branch_falls_back_to_the_api_when_git_fails(self) -> None:
+        gh = FakeGitHub({REFS: [{"ref": f"refs/heads/{RC}"}]})
+        self.assertEqual(gh.rc_branch(THU), RC)
+        self.assertEqual(gh.paths, [REFS])
+
+    def test_an_unreachable_github_is_said_not_hidden(self) -> None:
+        gh = FakeGitHub({"repos/dfinity/ic/pulls/1234": weekly.GitHubError("HTTP 403")})
+        text = weekly.answer_text("#1234", RC, gh)
+        self.assertIn("#1234: I couldn't check it on GitHub just now", text)
 
     def test_pr_status(self) -> None:
         gh = github(prs={

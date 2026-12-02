@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -37,6 +38,7 @@ PR_RE = re.compile(r"github\.com/dfinity/ic/pull/(\d{3,6})\b|(?<![\w/#])#(\d{3,6
 
 GITHUB_API = "https://api.github.com/"
 IC_REPO = "repos/dfinity/ic"
+IC_GIT_URL = "https://github.com/dfinity/ic.git"
 
 
 def week_of(now: dt.datetime) -> dt.date | None:
@@ -80,13 +82,23 @@ class GitHubError(Exception):
     pass
 
 
+def git_ls_remote(url: str, pattern: str) -> str:
+    """`git ls-remote --heads url pattern`; raises on failure."""
+    proc = subprocess.run(["git", "ls-remote", "--heads", url, pattern],
+                          capture_output=True, text=True, timeout=60, check=True,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    return proc.stdout
+
+
 class GitHub:
     """Read-only calls to the GitHub REST API for dfinity/ic."""
 
     def __init__(self, token: str | None = None,
-                 opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+                 opener: Callable[..., Any] = urllib.request.urlopen,
+                 ls_remote: Callable[[str, str], str] | None = None) -> None:
         self.token = token if token is not None else (os.environ.get("GITHUB_TOKEN") or None)
         self.opener = opener
+        self.ls_remote = ls_remote or git_ls_remote
 
     def get(self, path: str) -> Any:
         req = urllib.request.Request(GITHUB_API + path, headers={
@@ -106,9 +118,20 @@ class GitHub:
             raise GitHubError(f"GitHub {path}: {type(exc).__name__}") from exc
 
     def rc_branch(self, day: dt.date) -> str | None:
-        """The release candidate cut on `day` (the earliest, if several), or None yet."""
-        refs = self.get(f"{IC_REPO}/git/matching-refs/heads/rc--{day.isoformat()}_") or []
-        names = sorted(str(r["ref"]).removeprefix("refs/heads/") for r in refs)
+        """The release candidate cut on `day` (the earliest, if several), or None yet.
+
+        Asks git first: `git ls-remote` doesn't count against the GitHub API's
+        rate limit, which the cluster shares with other workloads. Falls back
+        to the API when git isn't available or fails.
+        """
+        pattern = f"rc--{day.isoformat()}_*"
+        try:
+            out = self.ls_remote(IC_GIT_URL, pattern)
+            names = sorted(line.split("\t", 1)[1].removeprefix("refs/heads/")
+                           for line in out.splitlines() if "\t" in line)
+        except (OSError, subprocess.SubprocessError):
+            refs = self.get(f"{IC_REPO}/git/matching-refs/heads/rc--{day.isoformat()}_") or []
+            names = sorted(str(r["ref"]).removeprefix("refs/heads/") for r in refs)
         return names[0] if names else None
 
     def pr_status(self, number: int, rc: str) -> str:
@@ -133,4 +156,11 @@ def answer_text(message_text: str, rc: str, github: GitHub) -> str:
     numbers = pr_numbers(message_text)
     if not numbers:
         return NO_PR_TEXT
-    return " ".join([github.pr_status(n, rc) for n in numbers] + [NEXT_STEP_TEXT])
+    lines = []
+    for n in numbers:
+        try:
+            lines.append(github.pr_status(n, rc))
+        except GitHubError:
+            # GitHub unreachable or rate-limited: say so rather than stay silent.
+            lines.append(f"#{n}: I couldn't check it on GitHub just now; DRE will look at it.")
+    return " ".join(lines + [NEXT_STEP_TEXT])

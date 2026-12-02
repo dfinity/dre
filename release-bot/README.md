@@ -32,7 +32,7 @@ With `RELEASE_BOT_THREAD=1`, the bot also runs the week's feature-build thread i
 2. **Until Friday afternoon** (14:00 UTC, `RELEASE_BOT_CLOSE_HOUR_UTC`), it answers each person's reply in that thread. For every `dfinity/ic` PR the reply names (a link or `#1234`, up to 3), it says whether the PR is already in this week's release candidate, merged after the cut, still open, or closed. A reply with no PR gets a short how-to. Confirming a build stays with DRE for now.
 3. **Friday afternoon**, it closes the thread with one message and stops answering.
 
-It reads GitHub's public API, unauthenticated (60 requests an hour) unless `GITHUB_TOKEN` is set. Only PR numbers are taken from replies: their text is never echoed or journaled. Answers are counted in the state as they go out, and a crash between posting and saving is caught by counting the bot's answers in the thread.
+It finds the release candidate with `git ls-remote`, which doesn't count against GitHub's API limit, and checks PRs through GitHub's public API, unauthenticated (60 requests an hour, shared with whatever else runs on the cluster) unless `GITHUB_TOKEN` is set. When a PR can't be checked, the answer says so. Only PR numbers are taken from replies: their text is never echoed or journaled. Answers are counted in the state as they go out, and a crash between posting and saving is caught by counting the bot's answers in the thread.
 
 It is off until the feature teams agree to the Thursday-to-Friday-afternoon window.
 
