@@ -1,5 +1,11 @@
 # Feature builds of the weekly IC OS release, besides `base`.
 #
+# STATUS: NOT USED YET. Nothing reads this file today: feature builds are
+# still requested from DRE in #eng-release and tracked in the Google Sheet,
+# and DRE cuts the branches by hand. An entry added here does not ship.
+# What follows describes the plan once the release planner and the release
+# bot's request tools read it (docs/zero-touch-release/agent-brief.md).
+#
 # Entries are added by pull request, normally by the release bot, and only
 # after a member listed in feature-owners.yaml confirmed the request in
 # #eng-release on Open Messaging. Every Thursday up to `until`, the release

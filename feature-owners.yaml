@@ -1,5 +1,8 @@
 # Who may confirm a feature build request (feature-builds.yaml), per team.
 #
+# STATUS: NOT USED YET. Nothing acts on confirmations from this list today
+# (see feature-builds.yaml); CI only checks that the file is well formed.
+#
 # Members are Open Team member ids (M-...): the author id Open Messaging shows
 # on a message. A build's confirmer must be listed under that build's own
 # team: the release bot checks the confirming reply's author against it in
