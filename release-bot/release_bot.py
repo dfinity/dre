@@ -328,16 +328,29 @@ class Bot:
     def reply(self, mention: dict[str, Any]) -> bool:
         """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one.
 
-        Returns False, posting nothing, when the thread already has a reply from
-        the bot after the mention: a reply that went out just before the runner
-        died, before its state was saved.
+        Write-ahead: before posting, the state records which mention is being
+        answered and how many bot messages its thread already holds. If the
+        runner dies after the post but before the state moves on, the next try
+        finds one more bot message than recorded, returns False and posts
+        nothing. Earlier replies in the same thread never count, so a second
+        mention there still gets its own answer.
         """
         # Threads are one level deep: a reply goes to the thread's root.
         root = mention.get("replyTo") or mention["id"]
-        at = to_int(mention["createdAt"])
         thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root)})", query=True)
-        if any(m.get("author") == EXPECTED_MEMBER and to_int(m.get("createdAt", 0)) > at for m in thread):
+        if "mentionsSinceNs" not in self.committed:
+            # No state at all (first start, or lost): don't re-answer the past.
+            # A bot reply after the mention counts as its answer here.
+            at = to_int(mention["createdAt"])
+            if any(m.get("author") == EXPECTED_MEMBER and to_int(m.get("createdAt", 0)) > at
+                   for m in thread):
+                return False
+        bot_messages = sum(1 for m in thread if m.get("author") == EXPECTED_MEMBER)
+        inflight = self.state.get("inflight") or {}
+        if inflight.get("id") == mention.get("id") and bot_messages > to_int(inflight.get("botMessages", 0)):
             return False
+        self.state["inflight"] = {"id": mention.get("id"), "botMessages": bot_messages}
+        self.save_state()
         self.post(REPLY_TEXT, reply_to=root)
         return True
 
@@ -473,6 +486,7 @@ class Bot:
                 else:
                     already += 1
                 self.mark_handled(r)
+                self.state.pop("inflight", None)
                 # The reply is out: commit now, so it is never sent twice.
                 self.save_state()
                 continue
