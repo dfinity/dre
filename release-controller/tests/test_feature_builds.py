@@ -10,12 +10,14 @@ SHEFU = "shefu-t3kr5-t5q3w-mqmdq-jabyv-vyvtf-cyyey-3kmo4-toyln-emubw-4qe"
 IO67A = "io67a-2jmkw-zup3h-snbwi-g6a5n-rm5dn-b6png-lvdpl-nqnto-yih6l-gqe"
 REGISTRY = {SHEFU, IO67A}
 OWNER = "M-8000342"
-OWNERS = {OWNER}
+OTHER_TEAM_OWNER = "M-9"
+OWNERS = {"consensus": {OWNER}, "nns": {OTHER_TEAM_OWNER}}
 
 
 def build(**overrides: typing.Any) -> dict[str, typing.Any]:
     b: dict[str, typing.Any] = {
         "name": "enable-heap-limits",
+        "team": "consensus",
         "pr": 1234,
         "commits": ["f80a8c35b50d6b155be5ba3a8803f68162d5c52a"],
         "targets": {"subnets": [SHEFU], "engines": []},
@@ -42,7 +44,7 @@ def test_valid_build_passes() -> None:
 
 
 def test_no_builds_pass() -> None:
-    assert feature_builds.check_builds({"builds": []}, set(), None, NOW) == []
+    assert feature_builds.check_builds({"builds": []}, {}, None, NOW) == []
 
 
 def test_builds_must_be_a_list() -> None:
@@ -144,7 +146,21 @@ def test_until_must_be_a_date() -> None:
 
 
 def test_unlisted_confirmer() -> None:
-    assert_one_error(errors_for(build(confirmed_by="M-1")), "not listed in feature-owners.yaml")
+    assert_one_error(errors_for(build(confirmed_by="M-1")), "not listed for team 'consensus'")
+
+
+def test_an_owner_of_another_team_cannot_confirm() -> None:
+    assert_one_error(errors_for(build(confirmed_by=OTHER_TEAM_OWNER)), "not listed for team 'consensus'")
+
+
+def test_unknown_team() -> None:
+    assert_one_error(errors_for(build(team="ledger")), "team 'ledger' is not in feature-owners.yaml")
+
+
+def test_team_is_required() -> None:
+    b = build()
+    del b["team"]
+    assert_one_error(errors_for(b), "missing ['team']")
 
 
 def test_agent_cannot_confirm() -> None:
@@ -168,7 +184,7 @@ def test_empty_thread() -> None:
 def test_owners_file() -> None:
     members, errors = feature_builds.check_owners({"teams": {"consensus": [OWNER, "M-9"], "nns": ["M-9"]}})
     assert errors == []
-    assert members == {OWNER, "M-9"}
+    assert members == {"consensus": {OWNER, "M-9"}, "nns": {"M-9"}}
 
 
 @pytest.mark.parametrize(
@@ -190,7 +206,7 @@ def test_bad_owners_files(data: typing.Any, fragment: str) -> None:
 def test_check_all_reports_both_files() -> None:
     errors = feature_builds.check_all({"builds": [build()]}, {"teams": {"consensus": ["A-1"]}}, REGISTRY, NOW)
     assert any("agents cannot confirm" in e for e in errors), errors
-    assert any("not listed in feature-owners.yaml" in e for e in errors), errors
+    assert any("not listed for team 'consensus'" in e for e in errors), errors
 
 
 def test_target_subnets() -> None:

@@ -30,17 +30,17 @@ SUBNET_RE = re.compile(r"^(?:[a-z2-7]{5}-){10}[a-z2-7]{3}$")
 
 # `base` is the release index's name for the build without features.
 RESERVED_NAMES = frozenset({"base"})
-BUILD_KEYS = frozenset({"name", "pr", "commits", "targets", "until", "confirmed_by", "confirmed_at", "thread"})
+BUILD_KEYS = frozenset({"name", "team", "pr", "commits", "targets", "until", "confirmed_by", "confirmed_at", "thread"})
 TARGET_KEYS = frozenset({"subnets", "engines"})
 THURSDAY = 3  # datetime.date.weekday()
 # A confirmation stamped a little ahead of the CI runner's clock is fine.
 CLOCK_SKEW = datetime.timedelta(minutes=5)
 
 
-def check_owners(data: typing.Any) -> tuple[set[str], list[str]]:
-    """Return every member allowed to confirm, and the errors in the file."""
+def check_owners(data: typing.Any) -> tuple[dict[str, set[str]], list[str]]:
+    """Return each team's members allowed to confirm its builds, and the errors in the file."""
     errors: list[str] = []
-    members: set[str] = set()
+    members: dict[str, set[str]] = {}
     if not isinstance(data, dict):
         return members, ["feature-owners.yaml: expected a mapping with a `teams` key"]
     unknown = set(data) - {"teams"}
@@ -67,7 +67,8 @@ def check_owners(data: typing.Any) -> tuple[set[str], list[str]]:
             if member in seen:
                 errors.append(f"{where}: {member} is listed twice")
             seen.add(member)
-            members.add(member)
+        if isinstance(team, str):
+            members[team] = seen
     return members, errors
 
 
@@ -99,12 +100,15 @@ def _as_utc_datetime(value: typing.Any) -> datetime.datetime | None:
 
 def check_builds(
     data: typing.Any,
-    owners: set[str],
+    owners: dict[str, set[str]],
     known_subnets: set[str] | None,
     now: datetime.datetime,
 ) -> list[str]:
     """
     Return the errors in feature-builds.yaml.
+
+    owners: each team's members, from feature-owners.yaml. A build's confirmer
+    must be listed for that build's own team.
 
     known_subnets: the subnets in the registry, or None to skip that check.
     now: the current time, timezone-aware.
@@ -149,6 +153,15 @@ def check_builds(
                 errors.append(f"{where}: another build already uses this name")
             else:
                 names.add(name)
+
+        team = build.get("team")
+        if "team" in build:
+            if not isinstance(team, str) or not TEAM_RE.match(team):
+                errors.append(f"{where}: team must be a team name from feature-owners.yaml")
+                team = None
+            elif team not in owners:
+                errors.append(f"{where}: team {team!r} is not in feature-owners.yaml")
+                team = None
 
         pr = build.get("pr")
         if "pr" in build and (isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0):
@@ -215,8 +228,10 @@ def check_builds(
                 errors.append(f"{where}: confirmed_by {confirmed_by} is an agent; only a person can confirm")
             elif not isinstance(confirmed_by, str) or not MEMBER_RE.match(confirmed_by):
                 errors.append(f"{where}: confirmed_by must be an Open Team member id like M-8000342")
-            elif confirmed_by not in owners:
-                errors.append(f"{where}: confirmed_by {confirmed_by} is not listed in feature-owners.yaml")
+            elif isinstance(team, str) and confirmed_by not in owners[team]:
+                errors.append(
+                    f"{where}: confirmed_by {confirmed_by} is not listed for team {team!r} in feature-owners.yaml"
+                )
 
         if "confirmed_at" in build:
             confirmed_at = _as_utc_datetime(build.get("confirmed_at"))

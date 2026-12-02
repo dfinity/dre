@@ -8,11 +8,13 @@
 #
 # CI (scripts/feature_builds_check.py) rejects an entry with an unknown or
 # reused name, an unknown subnet, a subnet already in another build, an
-# `until` that is not a Thursday or has passed, or an unlisted confirmer.
+# `until` that is not a Thursday or has passed, or a confirmer not listed for
+# the build's team.
 # Remove an entry once its `until` has passed.
 #
 # builds:
 #   - name: enable-heap-limits        # 1-41 of [a-z0-9-]; "base" is reserved
+#     team: consensus                 # a team in feature-owners.yaml; one of its owners confirms
 #     pr: 1234                        # the dfinity/ic pull request
 #     commits:                        # pinned when the owner confirmed
 #       - f80a8c35b50d6b155be5ba3a8803f68162d5c52a
