@@ -9,9 +9,9 @@ Commands:
   setup   first start: create the bot's key, redeem its invite code, link it
           to Open Agents. Run it yourself: it asks for the invite code.
   status  who the bot is, its Open Agents spec, its Open Messaging access.
-  run     the loop. This version is dry-run only: it reads its mentions and
-          journals what it saw. It has no code that posts, thinks with AI,
-          votes, merges or proposes anything.
+  run     the loop. It reads the bot's mentions in #eng-release and answers
+          each one in its thread with a fixed acknowledgement. It has no code
+          that thinks with AI, votes, merges or proposes anything.
 
 Chat messages are untrusted data: the loop never acts on their text and
 never copies it into the journal, only message ids and counts.
@@ -44,6 +44,14 @@ DFX = os.environ.get("RELEASE_BOT_DFX", "dfx")
 # The only channel the bot works in: Open Messaging #eng-release. Messages from
 # anywhere else (its DMs, channels it is invited to later) are ignored.
 RELEASE_CHANNEL = os.environ.get("RELEASE_BOT_CHANNEL", "CH-0465")
+# Thread replies: on unless RELEASE_BOT_REPLY=0. Pausing the agent in Open
+# Agents stops them too. The reply is fixed text until AI use is approved.
+REPLY = os.environ.get("RELEASE_BOT_REPLY", "1") != "0"
+MAX_REPLIES_PER_TURN = 5
+REPLY_TEXT = (
+    "Thanks for the mention. I'm the Release Agent, the bot that will run the weekly "
+    "IC OS release thread here. I can't act on requests yet, so please ask DRE for now."
+)
 STATE_FILE = Path(
     os.environ.get("RELEASE_BOT_STATE", Path.home() / ".config/release-bot/state.json")
 )
@@ -61,6 +69,8 @@ ALLOWED_METHODS = {
     (OPEN_AGENTS, "agentEndTurn"),
     (OPEN_MESSAGING, "myAccess"),
     (OPEN_MESSAGING, "listMentions"),
+    # Only ever called by Bot.reply: a thread reply in RELEASE_CHANNEL.
+    (OPEN_MESSAGING, "postMessage"),
 }
 
 DEFAULT_INTERVAL_S = 3600
@@ -119,6 +129,11 @@ def first(opt: list[Any]) -> Any:
     return opt[0] if opt else None
 
 
+def is_person(author: str) -> bool:
+    """Open Messaging authors: people are M-..., agents A-..., integrations svc:..."""
+    return author.startswith("M-") and author != EXPECTED_MEMBER
+
+
 class Dfx:
     """Calls canisters on mainnet as the bot's dfx identity."""
 
@@ -158,6 +173,8 @@ class Bot:
     log: Callable[[str], None] = print
     state_file: Path = STATE_FILE
     state: dict[str, Any] = field(default_factory=dict)
+    # The state as last written to disk: what a failed turn rolls back to.
+    committed: dict[str, Any] = field(default_factory=dict)
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -244,30 +261,67 @@ class Bot:
             self.state = json.loads(self.state_file.read_text())
         except (OSError, ValueError):
             self.state = {}
+        self.committed = dict(self.state)
 
     def save_state(self) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self.state_file.write_text(json.dumps(self.state))
+        self.committed = dict(self.state)
+
+    def reply(self, mention: dict[str, Any]) -> None:
+        """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one."""
+        # Threads are one level deep: a reply goes to the thread's root.
+        root = mention.get("replyTo") or mention["id"]
+        args = (f"({candid_text(RELEASE_CHANNEL)}, {candid_text(REPLY_TEXT)}, "
+                f"{candid_text(root)}, vec {{}}, \"\")")
+        res = self.call(OPEN_MESSAGING, "postMessage", args)
+        if not res.get("ok"):
+            raise CallError(f"postMessage refused: {res.get('message', '')}")
 
     def turn(self) -> str:
-        """One dry-run turn. Returns the journal note. Never posts."""
+        """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
+
+        Returns the journal note. With REPLY off, it only reads and reports.
+        """
         acc = self.messaging_access()
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
         since = to_int(self.state.get("mentionsSinceNs", 0))
         rows = self.call(OPEN_MESSAGING, "listMentions",
                          f"({since} : int, {MENTIONS_PAGE} : nat)", query=True)
-        fresh = [r for r in rows if to_int(r.get("createdAt", 0)) > since]
-        if fresh:
-            # The cursor covers ignored mentions too: they are never processed.
-            self.state["mentionsSinceNs"] = max(to_int(r["createdAt"]) for r in fresh)
-        new = [r for r in fresh if r.get("channelId") == RELEASE_CHANNEL]
-        ignored = len(fresh) - len(new)
-        ids = ", ".join(r.get("id", "?") for r in new[:10])
-        note = (f"dry-run: {len(new)} new mention(s) in {RELEASE_CHANNEL}"
-                + (f" ({ids})" if ids else "")
-                + (f"; {ignored} elsewhere ignored" if ignored else "")
-                + ". Would answer in thread; nothing was posted.")
+        fresh = sorted((r for r in rows if to_int(r.get("createdAt", 0)) > since),
+                       key=lambda r: to_int(r["createdAt"]))
+        handled: list[str] = []
+        ignored = skipped = left = 0
+        for i, r in enumerate(fresh):
+            if r.get("channelId") != RELEASE_CHANNEL:
+                ignored += 1  # DMs and any other channel: never processed
+            elif not is_person(r.get("author", "")):
+                skipped += 1  # never answer agents, integrations or itself: no loops
+            elif REPLY:
+                if len(handled) >= MAX_REPLIES_PER_TURN:
+                    left = len(fresh) - i  # the cursor stops here: next turn takes them
+                    break
+                self.reply(r)
+                handled.append(r.get("id", "?"))
+                self.state["mentionsSinceNs"] = to_int(r["createdAt"])
+                # The reply is out: commit now, so it is never sent twice.
+                self.save_state()
+                continue
+            else:
+                handled.append(r.get("id", "?"))
+            # Other mentions are committed with the turn, once it is journaled.
+            self.state["mentionsSinceNs"] = to_int(r["createdAt"])
+        ids = ", ".join(handled[:10])
+        if REPLY:
+            note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
+        else:
+            note = f"dry-run: {len(handled)} new mention(s) in {RELEASE_CHANNEL}"
+        note += ((f" ({ids})" if ids else "")
+                 + (f"; {skipped} from agents or integrations skipped" if skipped else "")
+                 + (f"; {ignored} elsewhere ignored" if ignored else "")
+                 + (f"; {left} left for the next turn" if left else ""))
+        note += "." if REPLY else ". Replies are off; nothing was posted."
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
         # that the cursor now moves past: say so in the journal.
@@ -294,15 +348,15 @@ class Bot:
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
             return interval
-        # The mentions cursor is committed only once the turn is journaled: if
-        # journaling fails, the next turn sees the same mentions again.
-        before = dict(self.state)
+        # Mentions not answered are committed only once the turn is journaled: if
+        # journaling fails, the next turn sees them again. A failure rolls back
+        # to the state on disk, which already holds every reply that went out.
         try:
             try:
                 note = self.turn()
                 kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
             except Exception as exc:  # report, never crash the loop
-                self.state = before
+                self.state = dict(self.committed)
                 note = f"turn failed: {str(exc)[:300]}"
                 kind = "error"
             try:
@@ -310,7 +364,7 @@ class Bot:
                 if not appended.get("ok"):
                     raise CallError(f"journalAppend refused: {appended.get('message', '')}")
             except Exception:
-                self.state = before
+                self.state = dict(self.committed)
                 raise
             self.save_state()
             beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")

@@ -12,9 +12,17 @@ The plan this is part of is in `docs/zero-touch-release/agent-brief.md` (Compone
 
 ## What it does today
 
-Each turn checks in with Open Agents and skips the turn if the bot is paused. It reads its Open Messaging mentions, if it has a role there. It then writes a dry-run note to the run journal, sends a heartbeat and schedules its next turn.
+Each turn checks in with Open Agents and skips the turn if the bot is paused. It reads its Open Messaging mentions and answers each one in `#eng-release` in its thread, with a fixed acknowledgement (no AI yet). It then writes a note to the run journal, sends a heartbeat and schedules its next turn.
 
-This version only reads. It contains no code that posts, calls the AI, votes, merges or proposes. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs. Mentions are untrusted data: the journal gets message ids and counts, never their text.
+Guardrails:
+
+- **One channel.** Only mentions in `#eng-release` (`CH-0465`) are processed. Mentions in its DMs or in any other channel are ignored.
+- **No loops.** It answers people only (`M-…` authors), never agents, integrations or itself, and its replies mention no one.
+- **Bounded.** At most 5 replies a turn; the rest wait for the next turn.
+- **No duplicates.** The cursor is saved as soon as a reply is out, so a later failure in the turn can't send it twice.
+- **Off switches.** Pause the agent in Open Agents, or set `RELEASE_BOT_REPLY=0` to read and report without posting.
+
+It contains no code that calls the AI, votes, merges or proposes. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
 
 ## Commands
 
@@ -36,6 +44,7 @@ Environment variables:
 | `RELEASE_BOT_STATE` | `~/.config/release-bot/state.json` | the mentions cursor |
 | `RELEASE_BOT_MEMBER` | `A-0236381470000002` | the member id `setup` expects |
 | `RELEASE_BOT_CHANNEL` | `CH-0465` (`#eng-release`) | the only channel whose messages are processed; mentions anywhere else, DMs included, are ignored |
+| `RELEASE_BOT_REPLY` | `1` | `0` turns thread replies off: the runner then only reads and reports |
 
 ## Container
 
@@ -50,9 +59,10 @@ The deployment for `dm1-dre1` is `bases/apps/release-bot` in `dfinity-ops/k8s`.
 
 ## What it still needs
 
-- **An Open Messaging member grant** for the agent, proposed in Open Team by an admin or a member of `agent-sponsors-rd-leads`, then approved by an owner. Until then, `status` says "no role" and turns read nothing.
-- **Security sign-off on AI use** before any turn calls `agentThink`.
-- The thread logic itself: the Thursday question, replies in the thread and the request tools.
+- **Security sign-off on AI use** before any turn calls `agentThink`; until then replies are a fixed acknowledgement.
+- The release logic itself: the Thursday question, answering requests and the request tools.
+
+The Open Messaging grant is in place (approved 2026-12-02): the agent is a member of `#eng-release` and sees no other channel.
 
 ## Tests
 
