@@ -460,13 +460,13 @@ class Bot:
             recent = weekly.last_thursday(now.date())
             if w.get("week") != recent.isoformat():
                 found = self.find_question(recent)
-                root = str(found["id"]) if found is not None else None
+                recent_root = str(found["id"]) if found is not None else ""
                 self.remember_root(w)
-                w = {"week": recent.isoformat(), "root": root or "", "rc": "", "answered": [],
-                     "closed": root is None}
+                w = {"week": recent.isoformat(), "root": recent_root, "rc": "", "answered": [],
+                     "closed": not recent_root}
                 self.state["weekly"] = w
                 self.save_state()
-                if root:
+                if recent_root:
                     parts.append(f"found the {recent} thread")
                     closed = self.close_if_due(w, now)
                     if closed:
