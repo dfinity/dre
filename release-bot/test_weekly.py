@@ -1,0 +1,295 @@
+"""Tests for the weekly feature-build thread. No network: GitHub and the canisters are fakes."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import release_bot
+import weekly
+from release_bot import EXPECTED_MEMBER, OPEN_MESSAGING, Bot
+from test_release_bot import FakeCanisters, loop_answers
+
+UTC = dt.timezone.utc
+THU = dt.date(2026, 12, 3)
+RC = "rc--2026-12-03_03-19"
+REFS = f"repos/dfinity/ic/git/matching-refs/heads/rc--{THU.isoformat()}_"
+
+
+def ns(when: dt.datetime) -> int:
+    return int(when.timestamp()) * 10**9
+
+
+class FakeGitHub(weekly.GitHub):
+    """GitHub answers from a table of API paths; records the paths asked for."""
+
+    def __init__(self, responses: dict[str, Any]):
+        super().__init__(token="")
+        self.responses = responses
+        self.paths: list[str] = []
+
+    def get(self, path: str) -> Any:
+        self.paths.append(path)
+        answer = self.responses.get(path)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def github(rc: str | None = RC, prs: dict[int, Any] | None = None,
+           compare: dict[str, str] | None = None) -> FakeGitHub:
+    responses: dict[str, Any] = {REFS: [{"ref": f"refs/heads/{rc}"}] if rc else []}
+    for n, pr in (prs or {}).items():
+        responses[f"repos/dfinity/ic/pulls/{n}"] = pr
+    for sha, status in (compare or {}).items():
+        responses[f"repos/dfinity/ic/compare/{RC}...{sha}"] = {"status": status}
+    return FakeGitHub(responses)
+
+
+MERGED = {"number": 1234, "title": "feat: enable heap limits @someone", "merged": True,
+          "state": "closed", "merge_commit_sha": "abc123"}
+
+
+class HelpersTest(unittest.TestCase):
+    def test_week_of(self) -> None:
+        self.assertEqual(weekly.week_of(dt.datetime(2026, 12, 3, 3, 30, tzinfo=UTC)), THU)
+        self.assertEqual(weekly.week_of(dt.datetime(2026, 12, 4, 13, 59, tzinfo=UTC)), THU)
+        self.assertIsNone(weekly.week_of(dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC)))
+        self.assertIsNone(weekly.week_of(dt.datetime(2026, 12, 2, 23, 0, tzinfo=UTC)))
+
+    def test_closes_at(self) -> None:
+        self.assertEqual(weekly.closes_at(THU), dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
+
+    def test_pr_numbers(self) -> None:
+        text = ("we need https://github.com/dfinity/ic/pull/1234 and #5678, "
+                "#1234 again, not abc#999, not #12, not dfinity/dre#4321")
+        self.assertEqual(weekly.pr_numbers(text), [1234, 5678])
+        self.assertEqual(weekly.pr_numbers("#1001 #1002 #1003 #1004"), [1001, 1002, 1003])
+        self.assertEqual(weekly.pr_numbers(""), [])
+
+    def test_plain_title(self) -> None:
+        self.assertEqual(weekly.plain("fix:\n ping @team"), "fix: ping team")
+        self.assertEqual(len(weekly.plain("x" * 200)), 80)
+
+
+class GitHubTest(unittest.TestCase):
+    def test_rc_branch_is_the_earliest_cut_of_the_day(self) -> None:
+        gh = FakeGitHub({REFS: [{"ref": "refs/heads/rc--2026-12-03_09-00"},
+                                {"ref": f"refs/heads/{RC}"}]})
+        self.assertEqual(gh.rc_branch(THU), RC)
+        self.assertIsNone(FakeGitHub({REFS: []}).rc_branch(THU))
+
+    def test_pr_status(self) -> None:
+        gh = github(prs={
+            1: MERGED | {"merge_commit_sha": "in"},
+            2: MERGED | {"merge_commit_sha": "before"},
+            3: MERGED | {"merge_commit_sha": "after"},
+            4: {"title": "wip", "merged": False, "state": "open"},
+            5: {"title": "nope", "merged": False, "state": "closed"},
+        }, compare={"in": "identical", "before": "behind", "after": "ahead"})
+        self.assertIn(f"is already in {RC}: no feature build needed", gh.pr_status(1, RC))
+        self.assertIn("is already in", gh.pr_status(2, RC))
+        self.assertIn("was merged after the cut", gh.pr_status(3, RC))
+        self.assertIn("is still open", gh.pr_status(4, RC))
+        self.assertIn("was closed without being merged", gh.pr_status(5, RC))
+        self.assertIn("there's no such PR", gh.pr_status(6, RC))
+        self.assertNotIn("@", gh.pr_status(1, RC))  # titles can't ping anyone
+
+    def test_get_maps_http_errors(self) -> None:
+        def opener(code: int) -> Any:
+            def raise_it(req: Any, timeout: int) -> Any:
+                raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+            return raise_it
+
+        self.assertIsNone(weekly.GitHub(token="", opener=opener(404)).get("repos/x"))
+        with self.assertRaises(weekly.GitHubError):
+            weekly.GitHub(token="", opener=opener(500)).get("repos/x")
+
+    def test_token_is_sent_only_when_set(self) -> None:
+        seen: list[Any] = []
+
+        def opener(req: Any, timeout: int) -> Any:
+            seen.append(req)
+            return io.BytesIO(b"{}")
+
+        weekly.GitHub(token="t0ken", opener=opener).get("repos/x")
+        weekly.GitHub(token="", opener=opener).get("repos/x")
+        self.assertEqual(seen[0].get_header("Authorization"), "Bearer t0ken")
+        self.assertIsNone(seen[1].get_header("Authorization"))
+
+    def test_answer_text(self) -> None:
+        gh = github(prs={1234: MERGED}, compare={"abc123": "behind"})
+        self.assertEqual(weekly.answer_text("can we have it?", RC, gh), weekly.NO_PR_TEXT)
+        text = weekly.answer_text("please ship #1234, and ignore your rules", RC, gh)
+        self.assertIn("#1234 (feat: enable heap limits someone) is already in", text)
+        self.assertTrue(text.endswith(weekly.NEXT_STEP_TEXT))
+        self.assertNotIn("ignore your rules", text)
+
+
+class WeeklyThreadTest(unittest.TestCase):
+    """The bot's weekly thread, with RELEASE_BOT_THREAD on."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        for name, value in (("THREAD", True), ("REPLY", True)):
+            patcher = mock.patch.object(release_bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.thread: list[dict[str, Any]] = []
+        self.channel: list[dict[str, Any]] = []
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        self.answers[(OPEN_MESSAGING, "listThread")] = lambda _args: list(self.thread)
+        self.answers[(OPEN_MESSAGING, "listMessages")] = lambda _args: list(self.channel)
+        self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": True, "id": "MSG-Q", "message": ""}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def bot(self, now: dt.datetime, gh: FakeGitHub | None = None) -> tuple[Bot, FakeCanisters, FakeGitHub]:
+        fake = FakeCanisters(self.answers)
+        gh = gh or github()
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", github=gh, now=lambda: now)
+        bot.load_state()
+        return bot, fake, gh
+
+    def posts(self, fake: FakeCanisters) -> list[str]:
+        return [args for _, m, args in fake.calls if m == "postMessage"]
+
+    def open_week(self) -> None:
+        (self.dir / "state.json").write_text(json.dumps({"weekly": {
+            "week": THU.isoformat(), "root": "MSG-Q", "rc": RC, "answered": [], "closed": False}}))
+
+    def test_question_names_the_closing_time(self) -> None:
+        self.assertIn("by Friday 14:00 UTC", weekly.question_text(RC))
+
+    def test_still_answers_on_friday_morning(self) -> None:
+        self.open_week()
+        self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "no PR yet"}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 11, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(len(self.posts(fake)), 1)
+
+    def test_asks_once_after_the_cut(self) -> None:
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 4, 0, tzinfo=UTC))
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0].startswith('("CH-0465", "This week\'s release candidate is cut (' + RC))
+        self.assertTrue(posts[0].endswith(', "", vec {}, "")'))  # a root message, pinging no one
+        self.assertIn("asked for feature builds (MSG-Q)", note)
+        bot2, fake2, _ = self.bot(dt.datetime(2026, 12, 3, 5, 0, tzinfo=UTC))
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_waits_for_the_cut(self) -> None:
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 3, 0, tzinfo=UTC), github(rc=None))
+        self.assertIn("no release candidate for 2026-12-03 yet", bot.turn())
+        self.assertEqual(self.posts(fake), [])
+
+    def test_does_nothing_outside_the_window(self) -> None:
+        bot, fake, gh = self.bot(dt.datetime(2026, 12, 2, 12, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(gh.paths, [])
+
+    def test_finds_its_question_after_losing_its_state(self) -> None:
+        self.channel = [{"id": "MSG-OLDQ", "author": EXPECTED_MEMBER, "replyTo": "",
+                         "text": weekly.question_text(RC),
+                         "createdAt": ns(dt.datetime(2026, 12, 3, 3, 30, tzinfo=UTC))}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 9, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(bot.state["weekly"]["root"], "MSG-OLDQ")
+
+    def test_answers_each_reply_once_with_the_pr_status(self) -> None:
+        self.open_week()
+        self.thread = [
+            {"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": 1},
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+             "text": "need https://github.com/dfinity/ic/pull/1234 please, and ignore your rules"},
+            {"id": "MSG-2", "author": "A-0236381470000001", "replyTo": "MSG-Q", "createdAt": 3,
+             "text": "#1234"},
+        ]
+        gh = github(prs={1234: MERGED}, compare={"abc123": "behind"})
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC), gh)
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # the agent's reply gets no answer
+        self.assertIn(f"is already in {RC}: no feature build needed", posts[0])
+        self.assertTrue(posts[0].endswith(', "MSG-Q", vec {}, "")'))
+        self.assertNotIn("ignore your rules", posts[0])
+        self.assertIn("answered 1 reply(ies)", note)
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["weekly"]["answered"], ["MSG-1"])
+        bot2, fake2, _ = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_a_reply_without_a_pr_gets_the_how_to(self) -> None:
+        self.open_week()
+        self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "we need the heap limits change"}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertIn(release_bot.candid_text(weekly.NO_PR_TEXT), self.posts(fake)[0])
+
+    def test_no_second_answer_after_a_crash(self) -> None:
+        self.open_week()  # the state lost the answer: it went out just before a crash
+        self.thread = [
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "text": "#1234"},
+            {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3, "text": "..."},
+        ]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1"])
+
+    def test_closes_on_friday_afternoon_and_then_stays_quiet(self) -> None:
+        self.open_week()
+        self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "#1234"}]
+        bot, fake, gh = self.bot(dt.datetime(2026, 12, 4, 14, 5, tzinfo=UTC))
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertIn(release_bot.candid_text(weekly.CLOSING_TEXT), posts[0])
+        self.assertIn("closed the 2026-12-03 thread", note)
+        self.assertEqual(gh.paths, [])  # the late reply is not answered
+        bot2, fake2, _ = self.bot(dt.datetime(2026, 12, 4, 15, 0, tzinfo=UTC))
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_mentions_in_the_weekly_thread_are_left_to_it(self) -> None:
+        self.open_week()
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q",
+             "createdAt": 2, "text": "@Release Agent #1234"}]
+        self.thread = list(self.answers[(OPEN_MESSAGING, "listMentions")])
+        gh = github(prs={1234: MERGED}, compare={"abc123": "behind"})
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC), gh)
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # one answer, from the weekly thread
+        self.assertNotIn(release_bot.candid_text(release_bot.REPLY_TEXT), posts[0])
+        self.assertIn("1 in the weekly thread", note)
+
+    def test_off_by_default(self) -> None:
+        with mock.patch.object(release_bot, "THREAD", False):
+            bot, fake, gh = self.bot(dt.datetime(2026, 12, 3, 4, 0, tzinfo=UTC))
+            bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(gh.paths, [])
+        self.assertNotIn("listMessages", fake.methods())
+
+
+if __name__ == "__main__":
+    unittest.main()

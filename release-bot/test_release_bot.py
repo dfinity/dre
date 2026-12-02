@@ -65,6 +65,7 @@ def loop_answers(access: dict[str, Any], mentions: list[dict[str, Any]] | None =
         (OPEN_MESSAGING, "myAccess"): access,
         (OPEN_MESSAGING, "listMentions"): mentions or [],
         (OPEN_MESSAGING, "listThread"): [],
+        (OPEN_MESSAGING, "listMessages"): [],
         (OPEN_MESSAGING, "postMessage"): {"ok": True, "id": "MSG-REPLY", "message": ""},
     }
 

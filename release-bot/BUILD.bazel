@@ -5,7 +5,7 @@ load("@//tools/python:py_oci_image.bzl", "py_oci_image")
 
 py_library(
     name = "release_bot_lib",
-    srcs = ["release_bot.py"],
+    srcs = ["release_bot.py", "weekly.py"],
     imports = ["."],
     tags = ["typecheck"],
 )
@@ -13,7 +13,7 @@ py_library(
 py_binary(
     name = "release-bot",
     main = "release_bot.py",
-    srcs = ["release_bot.py"],
+    srcs = ["release_bot.py", "weekly.py"],
     tags = ["typecheck"],
 )
 
@@ -21,6 +21,14 @@ py_test(
     name = "release_bot_test",
     srcs = ["test_release_bot.py"],
     main = "test_release_bot.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+py_test(
+    name = "weekly_test",
+    srcs = ["test_weekly.py", "test_release_bot.py"],
+    main = "test_weekly.py",
     tags = ["typecheck"],
     deps = [":release_bot_lib"],
 )
