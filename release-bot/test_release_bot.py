@@ -484,7 +484,7 @@ class ReplyTest(unittest.TestCase):
         answered = [a for f in (fake, fake2) for a in self.posts(f)]
         self.assertEqual(len(answered), 7)
 
-    def test_skips_a_mention_whose_thread_already_has_its_reply(self) -> None:
+    def test_with_no_state_a_mention_already_answered_is_skipped(self) -> None:
         answers = self.answers([person_mention(1)])
         answers[(OPEN_MESSAGING, "listThread")] = [
             {"id": "MSG-1", "author": "M-8000342", "createdAt": 1001},
@@ -515,16 +515,44 @@ class ReplyTest(unittest.TestCase):
             return {"ok": True, "id": "MSG-R", "message": ""}
 
         answers[(OPEN_MESSAGING, "postMessage")] = post
+        (self.dir / "state.json").write_text('{"mentionsSinceNs": 500, "handledAtCursor": ["MSG-0"]}')
         bot, fake, _ = make_bot(answers, self.dir)
         bot.load_state()
-        with mock.patch.object(Bot, "save_state", side_effect=OSError("killed")):
+        real_save = Bot.save_state
+        saves = {"n": 0}
+
+        def save_then_die(self_: Bot) -> None:
+            saves["n"] += 1
+            if saves["n"] == 2:  # the write-ahead save worked; the one after the post did not
+                raise OSError("killed")
+            real_save(self_)
+
+        with mock.patch.object(Bot, "save_state", save_then_die):
             with self.assertRaises(OSError):
-                bot.turn()  # the reply went out, the state did not
+                bot.turn()
         self.assertEqual(len(self.posts(fake)), 1)
-        self.assertFalse((self.dir / "state.json").exists())
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["inflight"],
+                         {"id": "MSG-1", "botMessages": 0})
         bot2, fake2, _ = make_bot(answers, self.dir)  # the runner restarts
         bot2.run(once=True)
         self.assertEqual(self.posts(fake2), [])
+        self.assertNotIn("inflight", json.loads((self.dir / "state.json").read_text()))
+
+    def test_two_mentions_in_one_thread_each_get_an_answer(self) -> None:
+        thread: list[dict[str, Any]] = []
+        answers = self.answers([person_mention(1, replyTo="MSG-ROOT"), person_mention(2, replyTo="MSG-ROOT")])
+        answers[(OPEN_MESSAGING, "listThread")] = lambda _args: list(thread)
+
+        def post(_args: str) -> Any:
+            # The reply to the first mention is newer than both mentions.
+            thread.append({"id": f"MSG-R{len(thread)}", "author": EXPECTED_MEMBER, "createdAt": 9000})
+            return {"ok": True, "id": "MSG-R", "message": ""}
+
+        answers[(OPEN_MESSAGING, "postMessage")] = post
+        (self.dir / "state.json").write_text('{"mentionsSinceNs": 500, "handledAtCursor": ["MSG-0"]}')
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.run(once=True)
+        self.assertEqual(len(self.posts(fake)), 2)
 
     def test_state_without_ids_treats_the_cursor_timestamp_as_done(self) -> None:
         (self.dir / "state.json").write_text('{"mentionsSinceNs": 1001}')
@@ -561,7 +589,8 @@ class ReplyTest(unittest.TestCase):
         # MSG-1 went out and stays committed; MSG-2 is retried next turn.
         self.assertEqual(bot.state["mentionsSinceNs"], 1001)
         self.assertEqual(json.loads((self.dir / "state.json").read_text()),
-                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"]})
+                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"],
+                          "inflight": {"id": "MSG-2", "botMessages": 0}})
 
 
 class SetupTest(unittest.TestCase):
