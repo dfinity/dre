@@ -81,6 +81,12 @@ def closes_at(week: dt.date) -> dt.datetime:
     return dt.datetime(friday.year, friday.month, friday.day, CLOSE_HOUR_UTC, tzinfo=dt.timezone.utc)
 
 
+def rc_in_question(text: str) -> str | None:
+    """The release candidate named in one of the bot's weekly questions."""
+    m = re.match(re.escape(QUESTION_PREFIX) + r" \((rc--[A-Za-z0-9_.-]+)\)", text)
+    return m.group(1) if m else None
+
+
 def question_text(rc: str) -> str:
     return (f"{QUESTION_PREFIX} ({rc}). Does anyone need a feature build? Reply in this "
             f"thread with the dfinity/ic PR by Friday {CLOSE_HOUR_UTC:02d}:00 UTC, and I'll tell you whether "

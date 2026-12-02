@@ -371,7 +371,7 @@ class Bot:
         return str(res.get("id", ""))
 
     # ---- the weekly feature-build thread -----------------------------------
-    def find_question(self, week: dt.date) -> str | None:
+    def find_question(self, week: dt.date) -> dict[str, Any] | None:
         """The bot's question for `week` if it is already in the channel (lost state).
 
         Pages back until it reaches messages older than the week's window, so a
@@ -390,7 +390,7 @@ class Bot:
                 if (m.get("author") == EXPECTED_MEMBER and not m.get("replyTo")
                         and str(m.get("text", "")).startswith(weekly.QUESTION_PREFIX)
                         and lo <= to_int(m.get("createdAt", 0)) < hi):
-                    return str(m["id"])
+                    return cast(dict[str, Any], m)
             oldest = min(rows, key=lambda m: to_int(m.get("createdAt", 0)))
             if to_int(oldest.get("createdAt", 0)) < lo:
                 return None
@@ -429,27 +429,38 @@ class Bot:
             parts.append(closed)
         week = weekly.week_of(now)
         if week is not None and w.get("week") != week.isoformat():
-            rc = self.github.rc_branch(week)
-            if rc is None:
-                return "; ".join(parts + [f"no release candidate for {week} yet"])
-            root = self.find_question(week)
-            if root is None:
+            # Ownership first: finding its own question needs no GitHub, so a
+            # GitHub outage can't leave this week's thread unclaimed.
+            found = self.find_question(week)
+            if found is not None:
+                self.remember_root(w)
+                w = {"week": week.isoformat(), "root": str(found["id"]),
+                     "rc": weekly.rc_in_question(str(found.get("text", ""))) or "",
+                     "answered": [], "closed": False}
+                self.state["weekly"] = w
+                self.save_state()
+                parts.append(f"found the {week} thread")
+            else:
+                rc = self.github.rc_branch(week)
+                if rc is None:
+                    return "; ".join(parts + [f"no release candidate for {week} yet"])
                 if self.now() >= weekly.closes_at(week):
                     # The lookups ran past the cutoff: don't ask with a passed deadline.
                     return "; ".join(parts + [f"too late to ask for {week}"])
                 root = self.post(weekly.question_text(rc))
                 parts.append(f"asked for feature builds ({root})")
-            self.remember_root(w)
-            w = {"week": week.isoformat(), "root": root, "rc": rc, "answered": [], "closed": False}
-            self.state["weekly"] = w
-            self.save_state()
+                self.remember_root(w)
+                w = {"week": week.isoformat(), "root": root, "rc": rc, "answered": [], "closed": False}
+                self.state["weekly"] = w
+                self.save_state()
         elif week is None:
             # Outside the request window. After a lost state, adopt the last
             # week's thread (never ask anew) so it gets closed and keeps its
             # mentions; with no thread found, remember that and stop looking.
             recent = weekly.last_thursday(now.date())
             if w.get("week") != recent.isoformat():
-                root = self.find_question(recent)
+                found = self.find_question(recent)
+                root = str(found["id"]) if found is not None else None
                 self.remember_root(w)
                 w = {"week": recent.isoformat(), "root": root or "", "rc": "", "answered": [],
                      "closed": root is None}
@@ -461,6 +472,13 @@ class Bot:
                     if closed:
                         parts.append(closed)
         if week is not None and w.get("root") and not w.get("closed"):
+            if not w.get("rc"):
+                rc = self.github.rc_branch(week)
+                if rc is None:
+                    return "; ".join(parts + [f"release candidate for {week} not known yet"])
+                w["rc"] = rc
+                self.state["weekly"] = dict(w)
+                self.save_state()
             answered = self.answer_thread(w)
             parts.append(f"answered {answered} reply(ies) in the {w['week']} thread")
         return "; ".join(parts)
@@ -512,6 +530,10 @@ class Bot:
         self.replies_left = MAX_REPLIES_PER_TURN
         weekly_on = THREAD and REPLY
         weekly_note = ""
+        # If the weekly step fails, which thread it owns may be unknown: hold
+        # back mentions that are thread replies (they may be in it) rather than
+        # answer them generically. Top-level mentions still get their reply.
+        hold_thread_mentions = False
         if weekly_on:
             try:
                 weekly_note = self.weekly_turn()
@@ -519,6 +541,7 @@ class Bot:
                 self.state = dict(self.committed)
                 self.log(f"Weekly thread failed: {str(exc)[:300]}")
                 weekly_note = f"skipped this turn ({journal_reason(exc)})"
+                hold_thread_mentions = True
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()
@@ -554,6 +577,9 @@ class Bot:
                 ignored += 1  # DMs and any other channel: never processed
             elif weekly_roots & {r.get("id"), r.get("replyTo")}:
                 in_weekly += 1  # the weekly thread answers these itself
+            elif hold_thread_mentions and r.get("replyTo"):
+                left = len(fresh) - i  # may be in the weekly thread: wait for it to be known
+                break
             elif not is_person(r.get("author", "")):
                 skipped += 1  # never answer agents, integrations or itself: no loops
             elif REPLY:

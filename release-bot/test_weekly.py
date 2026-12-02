@@ -83,6 +83,10 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(weekly.answered_ids(["x (re MSG-1)", "no ref", "(re MSG-1) in the middle",
                                               weekly.CLOSING_TEXT, "y (re MSG-22)\n"]), {"MSG-1", "MSG-22"})
 
+    def test_rc_in_question(self) -> None:
+        self.assertEqual(weekly.rc_in_question(weekly.question_text(RC)), RC)
+        self.assertIsNone(weekly.rc_in_question("something else"))
+
     def test_closes_at(self) -> None:
         self.assertEqual(weekly.closes_at(THU), dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
 
@@ -414,6 +418,41 @@ class WeeklyThreadTest(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertIn(release_bot.candid_text(release_bot.REPLY_TEXT), posts[0])
         self.assertIn("Weekly thread: skipped this turn (GitHubError)", note)
+
+    def test_lost_state_with_github_down_still_owns_the_thread(self) -> None:
+        q_at = ns(dt.datetime(2026, 12, 3, 3, 30, tzinfo=UTC))
+        self.channel = [{"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": q_at,
+                         "text": weekly.question_text(RC)}]
+        reply = {"channelId": "CH-0465", "id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q",
+                 "createdAt": q_at + 5, "text": "@Release Agent no PR yet"}
+        self.thread = [reply]
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [reply]
+        down = FakeGitHub({REFS: weekly.GitHubError("HTTP 403")})  # GitHub is unreachable
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC), down)  # no state file
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # the weekly answer only, never the generic reply too
+        self.assertIn("(re MSG-1)", posts[0])
+        self.assertNotIn(release_bot.candid_text(release_bot.REPLY_TEXT), posts[0])
+        self.assertEqual(bot.state["weekly"]["rc"], RC)  # read back from its own question
+        self.assertIn("found the 2026-12-03 thread", note)
+
+    def test_if_the_weekly_step_fails_thread_mentions_wait(self) -> None:
+        def broken(_args: str) -> Any:
+            raise release_bot.CallError("listMessages failed", safe="listMessages failed (dfx exited 1)")
+
+        self.answers[(OPEN_MESSAGING, "listMessages")] = broken
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-TOP", "author": "M-8000342", "replyTo": "", "createdAt": 5},
+            {"channelId": "CH-0465", "id": "MSG-IN", "author": "M-8000342", "replyTo": "MSG-SOME", "createdAt": 6},
+        ]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # only the top-level mention
+        self.assertIn('"MSG-TOP"', posts[0])
+        self.assertIn("1 left for the next turn", note)
+        self.assertEqual(bot.state["mentionsSinceNs"], 5)  # the thread reply stays due
 
     def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
         # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.
