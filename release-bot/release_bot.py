@@ -511,7 +511,14 @@ class Bot:
             return "dry-run: no Open Messaging role yet, so nothing was read."
         self.replies_left = MAX_REPLIES_PER_TURN
         weekly_on = THREAD and REPLY
-        weekly_note = self.weekly_turn() if weekly_on else ""
+        weekly_note = ""
+        if weekly_on:
+            try:
+                weekly_note = self.weekly_turn()
+            except Exception as exc:  # GitHub or a canister call failed: mentions still go on
+                self.state = dict(self.committed)
+                self.log(f"Weekly thread failed: {str(exc)[:300]}")
+                weekly_note = f"skipped this turn ({journal_reason(exc)})"
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()

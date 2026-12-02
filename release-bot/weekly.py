@@ -171,10 +171,16 @@ class GitHub:
             if cmp is None:
                 # The RC or the merge commit couldn't be resolved: don't guess.
                 raise GitHubError(f"GitHub could not compare {rc} with #{number}'s merge commit")
-            if cmp.get("status") in ("identical", "behind"):
+            status = cmp.get("status")
+            if status in ("identical", "behind"):
                 return f"{name} is already in {rc}: no feature build needed."
-            return (f"{name} was merged after the cut, so it isn't in {rc}: it ships next "
-                    "week, or needs a feature build this week.")
+            if status == "ahead":
+                return (f"{name} was merged after the cut, so it isn't in {rc}: it ships next "
+                        "week, or needs a feature build this week.")
+            # "diverged" (the RC has its own commits) or anything else: it isn't
+            # in the RC, but when it was merged relative to the cut isn't known.
+            return (f"{name} is merged but isn't in {rc}: it needs a feature build to ship "
+                    "this week.")
         if pr.get("state") == "open":
             return f"{name} is still open, so it isn't in {rc}: it would need a feature build."
         return f"{name} was closed without being merged."

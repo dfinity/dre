@@ -138,6 +138,12 @@ class GitHubTest(unittest.TestCase):
         self.assertIn("there's no such PR", gh.pr_status(6, RC))
         self.assertNotIn("@", gh.pr_status(1, RC))  # titles can't ping anyone
 
+    def test_a_diverged_compare_makes_no_timing_claim(self) -> None:
+        gh = github(prs={1234: MERGED}, compare={"abc123": "diverged"})
+        status = gh.pr_status(1234, RC)
+        self.assertIn(f"is merged but isn't in {RC}", status)
+        self.assertNotIn("after the cut", status)
+
     def test_a_failed_compare_is_reported_as_unchecked(self) -> None:
         gh = github(prs={1234: MERGED})  # no compare answer: GitHub said 404
         with self.assertRaises(weekly.GitHubError):
@@ -397,6 +403,17 @@ class WeeklyThreadTest(unittest.TestCase):
         self.assertTrue(posts[0].startswith('("CH-0465", "This week\'s release candidate is cut'))
         self.assertEqual(bot.state["weeklyRoots"], ["MSG-LASTWEEK"])
         self.assertIn("1 in the weekly thread", note)
+
+    def test_a_failing_weekly_step_does_not_block_mentions(self) -> None:
+        gh = FakeGitHub({REFS: weekly.GitHubError("HTTP 403")})  # no git, and the API refuses
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-M", "author": "M-8000342", "replyTo": "", "createdAt": 5}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 4, 0, tzinfo=UTC), gh)
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertIn(release_bot.candid_text(release_bot.REPLY_TEXT), posts[0])
+        self.assertIn("Weekly thread: skipped this turn (GitHubError)", note)
 
     def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
         # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.
