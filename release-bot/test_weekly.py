@@ -127,6 +127,12 @@ class GitHubTest(unittest.TestCase):
         self.assertIn("there's no such PR", gh.pr_status(6, RC))
         self.assertNotIn("@", gh.pr_status(1, RC))  # titles can't ping anyone
 
+    def test_a_failed_compare_is_reported_as_unchecked(self) -> None:
+        gh = github(prs={1234: MERGED})  # no compare answer: GitHub said 404
+        with self.assertRaises(weekly.GitHubError):
+            gh.pr_status(1234, RC)
+        self.assertIn("I couldn't check it on GitHub", weekly.answer_text("#1234", RC, gh))
+
     def test_get_maps_http_errors(self) -> None:
         def opener(code: int) -> Any:
             def raise_it(req: Any, timeout: int) -> Any:
@@ -189,9 +195,9 @@ class WeeklyThreadTest(unittest.TestCase):
     def posts(self, fake: FakeCanisters) -> list[str]:
         return [args for _, m, args in fake.calls if m == "postMessage"]
 
-    def open_week(self) -> None:
+    def open_week(self, **extra: Any) -> None:
         (self.dir / "state.json").write_text(json.dumps({"weekly": {
-            "week": THU.isoformat(), "root": "MSG-Q", "rc": RC, "answered": [], "closed": False}}))
+            "week": THU.isoformat(), "root": "MSG-Q", "rc": RC, "answered": [], "closed": False} | extra}))
 
     def test_question_names_the_closing_time(self) -> None:
         self.assertIn("by Friday 14:00 UTC", weekly.question_text(RC))
@@ -268,7 +274,8 @@ class WeeklyThreadTest(unittest.TestCase):
         self.assertIn(release_bot.candid_text(weekly.NO_PR_TEXT), self.posts(fake)[0])
 
     def test_no_second_answer_after_a_crash(self) -> None:
-        self.open_week()  # the state lost the answer: it went out just before a crash
+        # The write-ahead marker was saved, then the answer went out, then a crash.
+        self.open_week(inflight={"id": "MSG-1", "botMessages": 0})
         self.thread = [
             {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "text": "#1234"},
             {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3, "text": "..."},
@@ -277,6 +284,77 @@ class WeeklyThreadTest(unittest.TestCase):
         bot.turn()
         self.assertEqual(self.posts(fake), [])
         self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1"])
+
+    def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
+        # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.
+        self.open_week(answered=["MSG-1"])
+        self.thread = [
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "deleted": True},
+            {"id": "MSG-A1", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3, "text": "..."},
+            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 4, "text": "no PR"},
+        ]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(len(self.posts(fake)), 1)
+        self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1", "MSG-2"])
+        self.assertNotIn("inflight", bot.state["weekly"])
+
+    def test_weekly_answers_and_mentions_share_one_budget(self) -> None:
+        self.open_week()
+        self.thread = [{"id": f"MSG-W{i}", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 10 + i,
+                        "text": "no PR"} for i in range(4)]
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": f"MSG-M{i}", "author": "M-8000342", "replyTo": "",
+             "createdAt": 100 + i} for i in range(3)]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        note = bot.turn()
+        self.assertEqual(len(self.posts(fake)), release_bot.MAX_REPLIES_PER_TURN)
+        self.assertIn("2 left for the next turn", note)
+
+    def test_with_the_thread_off_its_mentions_get_normal_replies(self) -> None:
+        self.open_week()
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2}]
+        with mock.patch.object(release_bot, "THREAD", False):
+            bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+            note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertIn(release_bot.candid_text(release_bot.REPLY_TEXT), posts[0])
+        self.assertNotIn("in the weekly thread", note)
+
+    def test_closing_is_not_posted_twice(self) -> None:
+        self.open_week()  # closed wasn't saved, but the closing message went out
+        self.thread = [{"id": "MSG-C", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 9,
+                        "text": weekly.CLOSING_TEXT}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 14, 5, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertTrue(bot.state["weekly"]["closed"])
+
+    def test_question_search_pages_back_before_asking(self) -> None:
+        in_window = ns(dt.datetime(2026, 12, 3, 9, 0, tzinfo=UTC))
+        newest = [{"id": f"MSG-N{i}", "author": "M-8000342", "replyTo": "", "text": "chatter",
+                   "createdAt": in_window + 1000 + i} for i in range(50)]
+        older = [{"id": "MSG-OLDQ", "author": EXPECTED_MEMBER, "replyTo": "", "text": weekly.question_text(RC),
+                  "createdAt": in_window}]
+        self.answers[(OPEN_MESSAGING, "listMessages")] = lambda args: newest if ', "", ' in args else older
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(bot.state["weekly"]["root"], "MSG-OLDQ")
+        pages = [args for _, m, args in fake.calls if m == "listMessages"]
+        self.assertEqual(len(pages), 2)
+        self.assertIn('"MSG-N0"', pages[1])  # paged from the oldest message of the first page
+
+    def test_question_search_stops_at_the_start_of_the_week(self) -> None:
+        before_week = ns(dt.datetime(2026, 12, 2, 23, 0, tzinfo=UTC))
+        self.channel = [{"id": "MSG-OLD", "author": "M-8000342", "replyTo": "", "text": "x",
+                         "createdAt": before_week}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 4, 0, tzinfo=UTC))
+        bot.turn()
+        self.assertEqual(len(self.posts(fake)), 1)  # nothing found: it asks
+        self.assertEqual(len([1 for _, m, _ in fake.calls if m == "listMessages"]), 1)
 
     def test_closes_on_friday_afternoon_and_then_stays_quiet(self) -> None:
         self.open_week()

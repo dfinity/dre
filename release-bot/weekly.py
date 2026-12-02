@@ -141,7 +141,10 @@ class GitHub:
             return f"#{number}: there's no such PR in dfinity/ic."
         name = f"#{number} ({plain(pr.get('title', ''))})"
         if pr.get("merged"):
-            cmp = self.get(f"{IC_REPO}/compare/{rc}...{pr['merge_commit_sha']}") or {}
+            cmp = self.get(f"{IC_REPO}/compare/{rc}...{pr['merge_commit_sha']}")
+            if cmp is None:
+                # The RC or the merge commit couldn't be resolved: don't guess.
+                raise GitHubError(f"GitHub could not compare {rc} with #{number}'s merge commit")
             if cmp.get("status") in ("identical", "behind"):
                 return f"{name} is already in {rc}: no feature build needed."
             return (f"{name} was merged after the cut, so it isn't in {rc}: it ships next "

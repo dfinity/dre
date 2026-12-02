@@ -50,7 +50,10 @@ RELEASE_CHANNEL = os.environ.get("RELEASE_BOT_CHANNEL", "CH-0465")
 # Thread replies: on unless RELEASE_BOT_REPLY=0. Pausing the agent in Open
 # Agents stops them too. The reply is fixed text until AI use is approved.
 REPLY = os.environ.get("RELEASE_BOT_REPLY", "1") != "0"
-MAX_REPLIES_PER_TURN = 5
+MAX_REPLIES_PER_TURN = 5  # thread replies per turn, weekly answers and mentions together
+# How far back to look for this week's question after losing the state:
+# 40 pages of 50 messages.
+QUESTION_SEARCH_PAGES = 40
 # The weekly feature-build thread (weekly.py): off unless RELEASE_BOT_THREAD=1,
 # until the feature teams agree to its Thursday-to-Friday-afternoon window.
 THREAD = os.environ.get("RELEASE_BOT_THREAD", "0") == "1"
@@ -201,6 +204,8 @@ class Bot:
     state: dict[str, Any] = field(default_factory=dict)
     # The state as last written to disk: what a failed turn rolls back to.
     committed: dict[str, Any] = field(default_factory=dict)
+    # Thread replies this turn may still send, shared by the weekly thread and mentions.
+    replies_left: int = MAX_REPLIES_PER_TURN
     github: weekly.GitHub = field(default_factory=weekly.GitHub)
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
 
@@ -365,17 +370,31 @@ class Bot:
 
     # ---- the weekly feature-build thread -----------------------------------
     def find_question(self, week: dt.date) -> str | None:
-        """The bot's question for `week` if it is already in the channel (lost state)."""
+        """The bot's question for `week` if it is already in the channel (lost state).
+
+        Pages back until it reaches messages older than the week's window, so a
+        busy channel can't hide the question and cause a second one. If it runs
+        out of pages first, it raises rather than risk asking twice.
+        """
         start = dt.datetime(week.year, week.month, week.day, tzinfo=dt.timezone.utc)
         lo, hi = int(start.timestamp()) * 10**9, int(weekly.closes_at(week).timestamp()) * 10**9
-        rows = self.call(OPEN_MESSAGING, "listMessages",
-                         f"({candid_text(RELEASE_CHANNEL)}, \"\", 50 : nat)", query=True)
-        for m in rows:
-            if (m.get("author") == EXPECTED_MEMBER and not m.get("replyTo")
-                    and str(m.get("text", "")).startswith(weekly.QUESTION_PREFIX)
-                    and lo <= to_int(m.get("createdAt", 0)) < hi):
-                return str(m["id"])
-        return None
+        before = ""
+        for _ in range(QUESTION_SEARCH_PAGES):
+            rows = self.call(OPEN_MESSAGING, "listMessages",
+                             f"({candid_text(RELEASE_CHANNEL)}, {candid_text(before)}, 50 : nat)", query=True)
+            if not rows:
+                return None
+            for m in rows:
+                if (m.get("author") == EXPECTED_MEMBER and not m.get("replyTo")
+                        and str(m.get("text", "")).startswith(weekly.QUESTION_PREFIX)
+                        and lo <= to_int(m.get("createdAt", 0)) < hi):
+                    return str(m["id"])
+            oldest = min(rows, key=lambda m: to_int(m.get("createdAt", 0)))
+            if to_int(oldest.get("createdAt", 0)) < lo:
+                return None
+            before = str(oldest["id"])
+        raise CallError("could not page back far enough to find this week's question",
+                        safe="weekly question search ran out of pages")
 
     def weekly_turn(self) -> str:
         """Ask, answer and close the weekly thread. Returns a journal fragment."""
@@ -383,7 +402,11 @@ class Bot:
         w: dict[str, Any] = dict(self.state.get("weekly") or {})
         parts: list[str] = []
         if w and not w.get("closed") and now >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
-            self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
+            thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
+            # Posted just before a crash? Then it's already closed.
+            if not any(m.get("author") == EXPECTED_MEMBER
+                       and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
+                self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
             w["closed"] = True
             self.state["weekly"] = w
             self.save_state()
@@ -411,27 +434,36 @@ class Bot:
         replies = sorted((m for m in thread if m.get("replyTo") == w["root"] and not m.get("deleted")),
                          key=lambda m: (to_int(m.get("createdAt", 0)), str(m.get("id", ""))))
         people = [m for m in replies if is_person(m.get("author", ""))]
-        answers = [m for m in replies if m.get("author") == EXPECTED_MEMBER
-                   and not str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX)]
+        bot_messages = sum(1 for m in thread if m.get("author") == EXPECTED_MEMBER)
         done = list(w.get("answered", []))
-        # The bot answers people in order, one message each. More answers in the
-        # thread than recorded means some went out just before a crash: count
-        # those as done instead of answering twice.
-        pending = [m for m in people if m.get("id") not in done]
-        sent_unrecorded = max(len(answers) - (len(people) - len(pending)), 0)
-        for m in pending[:sent_unrecorded]:
-            done.append(str(m["id"]))
+        # Write-ahead, as for mentions: before each answer the state records
+        # which reply is being answered and how many bot messages the thread
+        # holds. One more bot message than that means the answer went out just
+        # before a crash: record it instead of answering twice.
+        inflight = w.pop("inflight", None) or {}
+        if (inflight.get("id") and inflight["id"] not in done
+                and bot_messages > to_int(inflight.get("botMessages", 0))):
+            done.append(str(inflight["id"]))
         count = 0
-        for m in pending[sent_unrecorded:][:MAX_REPLIES_PER_TURN]:
+        for m in (m for m in people if m.get("id") not in done):
+            if self.replies_left <= 0:
+                break  # the turn's reply budget is spent: the rest wait
+            w["answered"] = list(done)
+            w["inflight"] = {"id": m.get("id"), "botMessages": bot_messages}
+            self.state["weekly"] = dict(w)
+            self.save_state()
             # The reply's text is untrusted: only PR numbers are read from it.
             self.post(weekly.answer_text(str(m.get("text", "")), w["rc"], self.github), reply_to=w["root"])
+            bot_messages += 1
             done.append(str(m["id"]))
-            w["answered"] = done
+            w.pop("inflight", None)
+            w["answered"] = list(done)
             self.state["weekly"] = dict(w)
             self.save_state()  # this answer is out: never send it twice
+            self.replies_left -= 1
             count += 1
-        if w.get("answered") != done:
-            w["answered"] = done
+        if w.get("answered") != done or "inflight" in (self.state.get("weekly") or {}):
+            w["answered"] = list(done)
             self.state["weekly"] = dict(w)
             self.save_state()
         return count
@@ -444,8 +476,11 @@ class Bot:
         acc = self.messaging_access()
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
-        weekly_note = self.weekly_turn() if THREAD and REPLY else ""
-        weekly_root = (self.state.get("weekly") or {}).get("root")
+        self.replies_left = MAX_REPLIES_PER_TURN
+        weekly_on = THREAD and REPLY
+        weekly_note = self.weekly_turn() if weekly_on else ""
+        # Only while the weekly thread is on does it own its thread's mentions.
+        weekly_root = (self.state.get("weekly") or {}).get("root") if weekly_on else None
         since = to_int(self.state.get("mentionsSinceNs", 0))
         if "handledAtCursor" in self.state:
             # Re-query the cursor's own timestamp (listMentions returns only
@@ -478,11 +513,12 @@ class Bot:
             elif not is_person(r.get("author", "")):
                 skipped += 1  # never answer agents, integrations or itself: no loops
             elif REPLY:
-                if len(handled) >= MAX_REPLIES_PER_TURN:
+                if self.replies_left <= 0:
                     left = len(fresh) - i  # the cursor stops here: next turn takes them
                     break
                 if self.reply(r):
                     handled.append(r.get("id", "?"))
+                    self.replies_left -= 1
                 else:
                     already += 1
                 self.mark_handled(r)
