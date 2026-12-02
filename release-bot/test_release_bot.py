@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -346,6 +348,27 @@ class FailureTest(unittest.TestCase):
         self.assertIn("turn failed: ValueError", journal)
         self.assertNotIn("copied from a message", journal)
 
+    def test_interrupted_state_write_keeps_the_last_good_file(self) -> None:
+        state_file = self.dir / "state.json"
+        state_file.write_text('{"mentionsSinceNs": 1000, "handledAtCursor": ["MSG-0"]}')
+        bot, _, _ = make_bot({}, self.dir)
+        bot.load_state()
+        bot.state = {"mentionsSinceNs": 2000, "handledAtCursor": ["MSG-1"]}
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                bot.save_state()
+        self.assertEqual(json.loads(state_file.read_text()),
+                         {"mentionsSinceNs": 1000, "handledAtCursor": ["MSG-0"]})
+        self.assertEqual(sorted(os.listdir(self.dir)), ["state.json"])  # no temp file left
+        self.assertEqual(bot.committed["mentionsSinceNs"], 1000)
+
+    def test_unreadable_state_file_is_logged(self) -> None:
+        (self.dir / "state.json").write_text('{"mentionsSince')
+        bot, _, logs = make_bot({}, self.dir)
+        bot.load_state()
+        self.assertEqual(bot.state, {})
+        self.assertIn("unreadable", logs[-1])
+
     def test_refused_heartbeat_and_end_turn_are_logged(self) -> None:
         answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""})
         answers[(OPEN_AGENTS, "agentHeartbeat")] = {"ok": False, "message": "budget spent"}
@@ -406,7 +429,8 @@ class ReplyTest(unittest.TestCase):
             f'("CH-0465", {candid_text(release_bot.REPLY_TEXT)}, "MSG-1", vec {{}}, "")'])
         self.assertIn("replied in thread to 1 mention(s) in CH-0465 (MSG-1)", note)
         # Committed at once: the reply is out.
-        self.assertEqual((self.dir / "state.json").read_text(), '{"mentionsSinceNs": 1001}')
+        self.assertEqual(json.loads((self.dir / "state.json").read_text()),
+                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"]})
 
     def test_a_mention_inside_a_thread_is_answered_in_that_thread(self) -> None:
         bot, fake, _ = make_bot(self.answers([person_mention(2, replyTo="MSG-ROOT")]), self.dir)
@@ -441,6 +465,30 @@ class ReplyTest(unittest.TestCase):
         self.assertIn("2 left for the next turn", note)
         self.assertEqual(bot.state["mentionsSinceNs"], 1005)
 
+    def test_equal_timestamps_split_by_the_limit_are_all_answered(self) -> None:
+        mentions = [person_mention(i, createdAt=2000) for i in range(1, 8)]
+        answers = self.answers(mentions)  # the fake returns all seven every time
+        bot, fake, _ = make_bot(answers, self.dir)
+        bot.run(once=True)
+        self.assertEqual(len(self.posts(fake)), 5)
+        bot2, fake2, _ = make_bot(answers, self.dir)
+        bot2.run(once=True)
+        self.assertEqual(len(self.posts(fake2)), 2)
+        # The boundary timestamp itself is queried again (listMentions is strictly "after").
+        query = [args for _, m, args in fake2.calls if m == "listMentions"][0]
+        self.assertTrue(query.startswith("(1999 : int"))
+        bot3, fake3, _ = make_bot(answers, self.dir)
+        bot3.run(once=True)
+        self.assertEqual(self.posts(fake3), [])
+        answered = [a for f in (fake, fake2) for a in self.posts(f)]
+        self.assertEqual(len(answered), 7)
+
+    def test_state_without_ids_treats_the_cursor_timestamp_as_done(self) -> None:
+        (self.dir / "state.json").write_text('{"mentionsSinceNs": 1001}')
+        bot, fake, _ = make_bot(self.answers([person_mention(1)]), self.dir)
+        bot.run(once=True)
+        self.assertEqual(self.posts(fake), [])
+
     def test_no_second_reply_after_a_journal_failure(self) -> None:
         answers = self.answers([person_mention(1)])
         answers[(OPEN_AGENTS, "journalAppend")] = {"ok": False, "message": "append refused"}
@@ -469,7 +517,8 @@ class ReplyTest(unittest.TestCase):
         self.assertIn("postMessage refused: rate limited", journal)
         # MSG-1 went out and stays committed; MSG-2 is retried next turn.
         self.assertEqual(bot.state["mentionsSinceNs"], 1001)
-        self.assertEqual((self.dir / "state.json").read_text(), '{"mentionsSinceNs": 1001}')
+        self.assertEqual(json.loads((self.dir / "state.json").read_text()),
+                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"]})
 
 
 class SetupTest(unittest.TestCase):

@@ -276,14 +276,43 @@ class Bot:
     def load_state(self) -> None:
         try:
             self.state = json.loads(self.state_file.read_text())
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            self.state = {}
+        except (OSError, ValueError) as exc:
+            self.log(f"State file {self.state_file} unreadable ({type(exc).__name__}); starting from scratch.")
             self.state = {}
         self.committed = dict(self.state)
 
     def save_state(self) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self.state_file.write_text(json.dumps(self.state))
+        """Write the state atomically: an interrupted write leaves the last good file."""
+        directory = self.state_file.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{self.state_file.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_file)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         self.committed = dict(self.state)
+
+    def mark_handled(self, mention: dict[str, Any]) -> None:
+        """Move the cursor to this mention, remembering every id handled at its timestamp.
+
+        Mentions can share a timestamp, so the timestamp alone can't say which of
+        them are done: the ids at the cursor's timestamp are kept alongside it.
+        """
+        at = to_int(mention["createdAt"])
+        if at != to_int(self.state.get("mentionsSinceNs", 0)) or "handledAtCursor" not in self.state:
+            self.state["mentionsSinceNs"] = at
+            self.state["handledAtCursor"] = []
+        self.state["handledAtCursor"] = [*self.state["handledAtCursor"], mention.get("id", "?")]
 
     def reply(self, mention: dict[str, Any]) -> None:
         """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one."""
@@ -304,10 +333,27 @@ class Bot:
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
         since = to_int(self.state.get("mentionsSinceNs", 0))
+        if "handledAtCursor" in self.state:
+            # Re-query the cursor's own timestamp (listMentions returns only
+            # createdAt > its argument): mentions there not yet handled stay due.
+            done_at_cursor = set(self.state["handledAtCursor"])
+            query_since = max(since - 1, 0)
+        else:
+            # No ids saved with the cursor (a state from before they were):
+            # everything at its timestamp counts as handled.
+            done_at_cursor = None
+            query_since = since
         rows = self.call(OPEN_MESSAGING, "listMentions",
-                         f"({since} : int, {MENTIONS_PAGE} : nat)", query=True)
-        fresh = sorted((r for r in rows if to_int(r.get("createdAt", 0)) > since),
-                       key=lambda r: to_int(r["createdAt"]))
+                         f"({query_since} : int, {MENTIONS_PAGE} : nat)", query=True)
+
+        def due(r: dict[str, Any]) -> bool:
+            at = to_int(r.get("createdAt", 0))
+            if at != since:
+                return at > since
+            return done_at_cursor is not None and r.get("id") not in done_at_cursor
+
+        fresh = sorted((r for r in rows if due(r)),
+                       key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
         handled: list[str] = []
         ignored = skipped = left = 0
         for i, r in enumerate(fresh):
@@ -321,14 +367,14 @@ class Bot:
                     break
                 self.reply(r)
                 handled.append(r.get("id", "?"))
-                self.state["mentionsSinceNs"] = to_int(r["createdAt"])
+                self.mark_handled(r)
                 # The reply is out: commit now, so it is never sent twice.
                 self.save_state()
                 continue
             else:
                 handled.append(r.get("id", "?"))
             # Other mentions are committed with the turn, once it is journaled.
-            self.state["mentionsSinceNs"] = to_int(r["createdAt"])
+            self.mark_handled(r)
         ids = ", ".join(handled[:10])
         if REPLY:
             note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
