@@ -358,6 +358,7 @@ class Bot:
             return False
         self.state["inflight"] = {"id": mention.get("id"), "botMessages": bot_messages}
         self.save_state()
+        self.replies_left -= 1  # counted before posting: attempts, not successes
         self.post(REPLY_TEXT, reply_to=root)
         return True
 
@@ -412,8 +413,10 @@ class Bot:
         # Posted just before a crash? Then it's already closed.
         if not any(m.get("author") == EXPECTED_MEMBER
                    and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
+            # Counted before posting, like every thread reply: a post that times
+            # out but was delivered still uses the budget.
+            self.replies_left -= 1
             self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
-            self.replies_left -= 1  # a thread reply like any other
         w["closed"] = True
         self.state["weekly"] = dict(w)
         self.save_state()
@@ -506,12 +509,12 @@ class Bot:
             text = weekly.answer_text(str(m.get("text", "")), w["rc"], self.github)
             if self.now() >= closes:
                 break  # GitHub can be slow: never answer after the cutoff
+            self.replies_left -= 1  # counted before posting: attempts, not successes
             self.post(f"{text} {weekly.answer_ref(str(m['id']))}", reply_to=w["root"])
             done.append(str(m["id"]))
             w["answered"] = list(done)
             self.state["weekly"] = dict(w)
             self.save_state()
-            self.replies_left -= 1
             count += 1
         if w.get("answered") != done:
             w["answered"] = list(done)
@@ -588,7 +591,6 @@ class Bot:
                     break
                 if self.reply(r):
                     handled.append(r.get("id", "?"))
-                    self.replies_left -= 1
                 else:
                     already += 1
                 self.mark_handled(r)

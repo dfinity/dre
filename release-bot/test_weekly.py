@@ -454,6 +454,26 @@ class WeeklyThreadTest(unittest.TestCase):
         self.assertIn("1 left for the next turn", note)
         self.assertEqual(bot.state["mentionsSinceNs"], 5)  # the thread reply stays due
 
+    def test_a_post_that_fails_still_uses_the_budget(self) -> None:
+        self.open_week()
+        self.thread = [{"id": "MSG-W", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "no PR"}]
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": f"MSG-M{i}", "author": "M-8000342", "replyTo": "",
+             "createdAt": 100 + i} for i in range(5)]
+
+        def post(args: str) -> Any:
+            if '"MSG-Q"' in args:  # the weekly answer times out, though it may have been delivered
+                raise release_bot.CallError("postMessage failed: timeout", safe="postMessage failed (dfx exited 1)")
+            return {"ok": True, "id": "MSG-R", "message": ""}
+
+        self.answers[(OPEN_MESSAGING, "postMessage")] = post
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        note = bot.turn()
+        attempts = self.posts(fake)
+        self.assertEqual(len(attempts), release_bot.MAX_REPLIES_PER_TURN)  # 1 failed + 4 mentions
+        self.assertIn("1 left for the next turn", note)
+
     def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
         # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.
         self.open_week(answered=["MSG-1"])
