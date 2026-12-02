@@ -14,6 +14,7 @@ from it, and it is never echoed or journaled.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import os
 import re
@@ -138,7 +139,8 @@ class GitHub:
             if exc.code == 404:
                 return None
             raise GitHubError(f"GitHub {path}: HTTP {exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+            # Includes a truncated body (http.client.IncompleteRead) and timeouts.
             raise GitHubError(f"GitHub {path}: {type(exc).__name__}") from exc
 
     def rc_branch(self, day: dt.date) -> str | None:

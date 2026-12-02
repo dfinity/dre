@@ -54,6 +54,8 @@ MAX_REPLIES_PER_TURN = 5  # thread replies per turn, weekly answers and mentions
 # How far back to look for this week's question after losing the state:
 # 40 pages of 50 messages.
 QUESTION_SEARCH_PAGES = 40
+# Earlier weekly threads whose mentions stay quiet: about two months' worth.
+PAST_WEEKLY_ROOTS = 8
 # The weekly feature-build thread (weekly.py): off unless RELEASE_BOT_THREAD=1,
 # until the feature teams agree to its Thursday-to-Friday-afternoon window.
 THREAD = os.environ.get("RELEASE_BOT_THREAD", "0") == "1"
@@ -396,6 +398,12 @@ class Bot:
         raise CallError("could not page back far enough to find this week's question",
                         safe="weekly question search ran out of pages")
 
+    def remember_root(self, w: dict[str, Any]) -> None:
+        """Keep an earlier week's root, so mentions in its closed thread stay quiet."""
+        if w.get("root"):
+            roots = [r for r in self.state.get("weeklyRoots", []) if r != w["root"]]
+            self.state["weeklyRoots"] = (roots + [w["root"]])[-PAST_WEEKLY_ROOTS:]
+
     def close_if_due(self, w: dict[str, Any], now: dt.datetime) -> str:
         """Close `w`'s thread once its window has passed. Idempotent."""
         if not w.get("root") or w.get("closed") or now < weekly.closes_at(dt.date.fromisoformat(w["week"])):
@@ -405,6 +413,7 @@ class Bot:
         if not any(m.get("author") == EXPECTED_MEMBER
                    and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
             self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
+            self.replies_left -= 1  # a thread reply like any other
         w["closed"] = True
         self.state["weekly"] = dict(w)
         self.save_state()
@@ -425,8 +434,12 @@ class Bot:
                 return "; ".join(parts + [f"no release candidate for {week} yet"])
             root = self.find_question(week)
             if root is None:
+                if self.now() >= weekly.closes_at(week):
+                    # The lookups ran past the cutoff: don't ask with a passed deadline.
+                    return "; ".join(parts + [f"too late to ask for {week}"])
                 root = self.post(weekly.question_text(rc))
                 parts.append(f"asked for feature builds ({root})")
+            self.remember_root(w)
             w = {"week": week.isoformat(), "root": root, "rc": rc, "answered": [], "closed": False}
             self.state["weekly"] = w
             self.save_state()
@@ -437,6 +450,7 @@ class Bot:
             recent = weekly.last_thursday(now.date())
             if w.get("week") != recent.isoformat():
                 root = self.find_question(recent)
+                self.remember_root(w)
                 w = {"week": recent.isoformat(), "root": root or "", "rc": "", "answered": [],
                      "closed": root is None}
                 self.state["weekly"] = w
@@ -498,8 +512,12 @@ class Bot:
         self.replies_left = MAX_REPLIES_PER_TURN
         weekly_on = THREAD and REPLY
         weekly_note = self.weekly_turn() if weekly_on else ""
-        # Only while the weekly thread is on does it own its thread's mentions.
-        weekly_root = (self.state.get("weekly") or {}).get("root") if weekly_on else None
+        # Only while the weekly thread is on does it own its threads' mentions:
+        # this week's, and the closed ones of earlier weeks.
+        weekly_roots: set[str] = set()
+        if weekly_on:
+            weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
+                                        (self.state.get("weekly") or {}).get("root")] if r}
         since = to_int(self.state.get("mentionsSinceNs", 0))
         if "handledAtCursor" in self.state:
             # Re-query the cursor's own timestamp (listMentions returns only
@@ -527,7 +545,7 @@ class Bot:
         for i, r in enumerate(fresh):
             if r.get("channelId") != RELEASE_CHANNEL:
                 ignored += 1  # DMs and any other channel: never processed
-            elif weekly_root and weekly_root in (r.get("id"), r.get("replyTo")):
+            elif weekly_roots & {r.get("id"), r.get("replyTo")}:
                 in_weekly += 1  # the weekly thread answers these itself
             elif not is_person(r.get("author", "")):
                 skipped += 1  # never answer agents, integrations or itself: no loops

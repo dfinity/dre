@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import io
+import itertools
 import json
 import tempfile
 import unittest
@@ -141,6 +143,15 @@ class GitHubTest(unittest.TestCase):
         with self.assertRaises(weekly.GitHubError):
             gh.pr_status(1234, RC)
         self.assertIn("I couldn't check it on GitHub", weekly.answer_text("#1234", RC, gh))
+
+    def test_a_truncated_response_is_a_github_error(self) -> None:
+        class Truncated(io.BytesIO):
+            def read(self, *args: Any) -> bytes:
+                raise http.client.IncompleteRead(b"{", 10)
+
+        gh = weekly.GitHub(token="", opener=lambda req, timeout: Truncated(b""))
+        with self.assertRaises(weekly.GitHubError):
+            gh.get("repos/x")
 
     def test_get_maps_http_errors(self) -> None:
         def opener(code: int) -> Any:
@@ -352,6 +363,40 @@ class WeeklyThreadTest(unittest.TestCase):
         bot.turn()
         self.assertEqual(self.posts(fake), [])
         self.assertEqual(bot.state["weekly"]["answered"], [])
+
+    def test_the_closing_message_uses_the_reply_budget(self) -> None:
+        self.open_week()
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": f"MSG-M{i}", "author": "M-8000342", "replyTo": "",
+             "createdAt": 100 + i} for i in range(5)]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 14, 5, tzinfo=UTC))
+        note = bot.turn()
+        self.assertEqual(len(self.posts(fake)), release_bot.MAX_REPLIES_PER_TURN)  # closing + 4
+        self.assertIn("1 left for the next turn", note)
+
+    def test_no_question_once_the_cutoff_passes_during_the_lookups(self) -> None:
+        times = itertools.chain([dt.datetime(2026, 12, 4, 13, 59, tzinfo=UTC)],
+                                itertools.repeat(dt.datetime(2026, 12, 4, 14, 0, 1, tzinfo=UTC)))
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 13, 59, tzinfo=UTC))
+        bot.now = lambda: next(times)
+        note = bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertIn("too late to ask for 2026-12-03", note)
+
+    def test_mentions_in_last_weeks_closed_thread_stay_quiet(self) -> None:
+        (self.dir / "state.json").write_text(json.dumps({"weekly": {
+            "week": "2026-11-26", "root": "MSG-LASTWEEK", "rc": "rc--2026-11-26_03-20", "answered": [],
+            "closed": True}}))
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-L", "author": "M-8000342", "replyTo": "MSG-LASTWEEK",
+             "createdAt": 5}]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 4, 0, tzinfo=UTC))  # this week starts
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # only this week's question
+        self.assertTrue(posts[0].startswith('("CH-0465", "This week\'s release candidate is cut'))
+        self.assertEqual(bot.state["weeklyRoots"], ["MSG-LASTWEEK"])
+        self.assertIn("1 in the weekly thread", note)
 
     def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
         # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.
