@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Release Bot runner: connects the bot to Open SaaS and runs its loop.
+
+A small stand-in for the Open Agents runner (scripts/agent-runner.mjs in the
+private Open SaaS service repo). It talks to the live canisters through dfx,
+as the bot's own dfx identity, and needs nothing but Python 3 and dfx.
+
+Commands:
+  setup   first start: create the bot's key, redeem its invite code, link it
+          to Open Agents. Run it yourself: it asks for the invite code.
+  status  who the bot is, its Open Agents spec, its Open Messaging access.
+  run     the loop. It reads the bot's mentions in #eng-release and answers
+          each one in its thread with a fixed acknowledgement. It has no code
+          that thinks with AI, votes, merges or proposes anything.
+
+Chat messages are untrusted data: the loop never acts on their text and
+never copies it into the journal, only message ids and counts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, cast
+
+OPEN_TEAM = "2hsws-5aaaa-aaaaz-qabhq-cai"
+OPEN_AGENTS = "4cznn-4aaaa-aaaaz-qabrq-cai"
+OPEN_MESSAGING = "465x4-laaaa-aaaaz-qabtq-cai"
+
+# The agent Open Team registered for the release ("Release Agent").
+EXPECTED_MEMBER = os.environ.get("RELEASE_BOT_MEMBER", "A-0236381470000002")
+IDENTITY = os.environ.get("RELEASE_BOT_IDENTITY", "release-bot")
+# The container image ships dfx at /usr/local/bin/dfx; locally it is on PATH.
+DFX = os.environ.get("RELEASE_BOT_DFX", "dfx")
+# The only channel the bot works in: Open Messaging #eng-release. Messages from
+# anywhere else (its DMs, channels it is invited to later) are ignored.
+RELEASE_CHANNEL = os.environ.get("RELEASE_BOT_CHANNEL", "CH-0465")
+# Thread replies: on unless RELEASE_BOT_REPLY=0. Pausing the agent in Open
+# Agents stops them too. The reply is fixed text until AI use is approved.
+REPLY = os.environ.get("RELEASE_BOT_REPLY", "1") != "0"
+MAX_REPLIES_PER_TURN = 5
+REPLY_TEXT = (
+    "Thanks for the mention. I'm the Release Agent, the bot that will run the weekly "
+    "IC OS release thread here. I can't act on requests yet, so please ask DRE for now."
+)
+STATE_FILE = Path(
+    os.environ.get("RELEASE_BOT_STATE", Path.home() / ".config/release-bot/state.json")
+)
+
+# Every method this runner may call. The tests check the loop stays inside it.
+ALLOWED_METHODS = {
+    (OPEN_TEAM, "myMember"),
+    (OPEN_TEAM, "redeemInviteCode"),
+    (OPEN_TEAM, "generateOnboardingCode"),
+    (OPEN_AGENTS, "agentCheckIn"),
+    (OPEN_AGENTS, "linkAgent"),
+    (OPEN_AGENTS, "agentBeginTurn"),
+    (OPEN_AGENTS, "agentHeartbeat"),
+    (OPEN_AGENTS, "journalAppend"),
+    (OPEN_AGENTS, "agentEndTurn"),
+    (OPEN_MESSAGING, "myAccess"),
+    (OPEN_MESSAGING, "listMentions"),
+    # Only ever called by Bot.reply: check the thread, then reply in RELEASE_CHANNEL.
+    (OPEN_MESSAGING, "listThread"),
+    (OPEN_MESSAGING, "postMessage"),
+}
+
+DEFAULT_INTERVAL_S = 3600
+MIN_INTERVAL_S = 60
+NOT_LINKED_SLEEP_S = 300
+# Open Messaging caps a listMentions page at 50.
+MENTIONS_PAGE = 50
+# After a failed iteration: 60s, 120s, 240s... capped at 15 minutes.
+BACKOFF_BASE_S = 60
+BACKOFF_MAX_S = 900
+
+
+class CallError(Exception):
+    """A failed or refused canister call.
+
+    str(error) is the full detail, which may include dfx's stderr and so parts of
+    a response: it goes to the runner's own log only. `safe` says which call
+    failed and how, with no response data: it is what may go in the journal.
+    """
+
+    def __init__(self, message: str, safe: str | None = None) -> None:
+        super().__init__(message)
+        self.safe = safe if safe is not None else message
+
+
+def journal_reason(exc: Exception) -> str:
+    """What the journal may say about a failure: never message text."""
+    if isinstance(exc, CallError):
+        return exc.safe[:200]
+    return type(exc).__name__
+
+
+def candid_text(value: str) -> str:
+    """Quote a Python string as a Candid text literal."""
+    out = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append("\\u{%x}" % ord(ch))
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def parse_schedule(hint: str) -> int:
+    """'every 60m' -> 3600. Unknown hints fall back to one hour."""
+    m = re.fullmatch(r"\s*every\s+(\d+)\s*([smhd])\s*", hint or "", re.IGNORECASE)
+    if not m:
+        return DEFAULT_INTERVAL_S
+    n = int(m.group(1))
+    seconds = n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2).lower()]
+    return max(seconds, MIN_INTERVAL_S)
+
+
+def to_int(value: Any) -> int:
+    """dfx JSON may render big Candid ints as strings, sometimes with underscores."""
+    return int(str(value).replace("_", ""))
+
+
+def first(opt: list[Any]) -> Any:
+    """Candid opt values arrive from dfx JSON as [] or [value]."""
+    return opt[0] if opt else None
+
+
+def is_person(author: str) -> bool:
+    """Open Messaging authors: people are M-..., agents A-..., integrations svc:..."""
+    return author.startswith("M-") and author != EXPECTED_MEMBER
+
+
+class Dfx:
+    """Calls canisters on mainnet as the bot's dfx identity."""
+
+    def __init__(self, identity: str = IDENTITY):
+        self.identity = identity
+
+    def call(self, canister: str, method: str, args: str = "()", query: bool = False,
+             secret: str | None = None) -> Any:
+        if (canister, method) not in ALLOWED_METHODS:
+            raise CallError(f"{method} is not on the allowed list")
+        cmd = [DFX, "canister", "--ic", "--identity", self.identity, "call"]
+        if query:
+            cmd.append("--query")
+        env = dict(os.environ, DFX_WARNING="-mainnet_plaintext_identity")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Arguments go through a private file, so codes never show up in `ps`.
+            arg_file = Path(tmp) / "arg"
+            arg_file.touch(mode=0o600)
+            arg_file.write_text(args)
+            cmd += ["--argument-file", str(arg_file), canister, method, "--output", "json"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+        if proc.returncode != 0:
+            err = proc.stderr.strip()
+            if secret:
+                # Redact the whole message first: truncating first could cut the
+                # secret in half and leave the kept half unredacted.
+                err = err.replace(secret, "<redacted>")
+            raise CallError(f"{method} failed: {err[-600:]}",
+                            safe=f"{method} failed (dfx exited {proc.returncode})")
+        return json.loads(proc.stdout)
+
+
+@dataclass
+class Bot:
+    call: Callable[..., Any]
+    sleep: Callable[[float], None] = time.sleep
+    now_ns: Callable[[], int] = time.time_ns
+    log: Callable[[str], None] = print
+    state_file: Path = STATE_FILE
+    state: dict[str, Any] = field(default_factory=dict)
+    # The state as last written to disk: what a failed turn rolls back to.
+    committed: dict[str, Any] = field(default_factory=dict)
+
+    # ---- reads -----------------------------------------------------------
+    def my_member(self) -> dict[str, Any] | None:
+        return cast(dict[str, Any] | None, first(self.call(OPEN_TEAM, "myMember", query=True)))
+
+    def check_in(self) -> dict[str, Any]:
+        return cast(dict[str, Any], self.call(OPEN_AGENTS, "agentCheckIn", query=True))
+
+    def messaging_access(self) -> dict[str, Any]:
+        return cast(dict[str, Any], self.call(OPEN_MESSAGING, "myAccess", query=True))
+
+    # ---- setup -----------------------------------------------------------
+    def setup(self, ask_code: Callable[[], str]) -> bool:
+        member = self.my_member()
+        if member is None:
+            code = ask_code().strip()
+            if not code:
+                self.log("No invite code given; nothing changed.")
+                return False
+            res = self.call(OPEN_TEAM, "redeemInviteCode", f"({candid_text(code)})", secret=code)
+            if not res.get("ok"):
+                self.log(f"Open Team refused the invite code: {res.get('message', '')}")
+                return False
+            member = self.my_member()
+        if member is None:
+            self.log("Open Team still does not know this key. Stopping.")
+            return False
+        if member.get("memberId") != EXPECTED_MEMBER or member.get("kind") != "agent":
+            self.log(
+                f"This key belongs to {member.get('memberId')} ({member.get('kind')}), "
+                f"not the release agent {EXPECTED_MEMBER}. Stopping."
+            )
+            return False
+        self.log(f"Open Team: this key is {member['memberId']} "
+                 f"({member.get('firstName', '')} {member.get('lastName', '')}).")
+
+        ci = self.check_in()
+        if not ci.get("ok") and "not linked" in ci.get("message", ""):
+            oc = self.call(OPEN_TEAM, "generateOnboardingCode")
+            if not oc.get("ok"):
+                self.log(f"Open Team would not make an onboarding code: {oc.get('message', '')}")
+                return False
+            code = oc["code"]
+            res = self.call(OPEN_AGENTS, "linkAgent", f"({candid_text(code)})", secret=code)
+            if not res.get("ok"):
+                self.log(f"Open Agents refused the link: {res.get('message', '')}")
+                return False
+            ci = self.check_in()
+        self.log(f"Open Agents: {'linked' if ci.get('ok') else ci.get('message', '')}.")
+        return bool(ci.get("ok"))
+
+    # ---- status ----------------------------------------------------------
+    def status(self) -> None:
+        member = self.my_member()
+        if member:
+            self.log(f"Open Team: {member['memberId']} ({member.get('kind', '')}).")
+        else:
+            self.log("Open Team: key not bound yet: run setup.")
+        ci = self.check_in()
+        if ci.get("ok"):
+            spec = first(ci.get("spec", [])) or {}
+            self.log(
+                "Open Agents: linked, "
+                f"{'paused' if spec.get('paused') else 'running'}, "
+                f"{'probation (dry-run)' if ci.get('probation') else 'promoted'}, "
+                f"approval gate {'on' if ci.get('requiresApproval') else 'off'}, "
+                f"schedule '{spec.get('schedule', '')}', "
+                f"budgets {spec.get('maxCallsPerDay', 0)} calls / {spec.get('maxTokensPerDay', 0)} tokens a day."
+            )
+        else:
+            self.log(f"Open Agents: {ci.get('message', '')}")
+        acc = self.messaging_access()
+        if not first(acc.get("memberId", [])):
+            self.log("Open Messaging: does not recognise this key yet.")
+        elif not acc.get("role"):
+            self.log("Open Messaging: recognised, but no role. It needs an approved member grant "
+                     "for open-messaging in Open Team.")
+        else:
+            self.log(f"Open Messaging: role '{acc['role']}'.")
+
+    # ---- the loop --------------------------------------------------------
+    def load_state(self) -> None:
+        try:
+            self.state = json.loads(self.state_file.read_text())
+        except FileNotFoundError:
+            self.state = {}
+        except (OSError, ValueError) as exc:
+            self.log(f"State file {self.state_file} unreadable ({type(exc).__name__}); starting from scratch.")
+            self.state = {}
+        self.committed = dict(self.state)
+
+    def save_state(self) -> None:
+        """Write the state atomically: an interrupted write leaves the last good file."""
+        directory = self.state_file.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{self.state_file.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_file)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        self.committed = dict(self.state)
+
+    def mark_handled(self, mention: dict[str, Any]) -> None:
+        """Move the cursor to this mention, remembering every id handled at its timestamp.
+
+        Mentions can share a timestamp, so the timestamp alone can't say which of
+        them are done: the ids at the cursor's timestamp are kept alongside it.
+        """
+        at = to_int(mention["createdAt"])
+        if at != to_int(self.state.get("mentionsSinceNs", 0)) or "handledAtCursor" not in self.state:
+            self.state["mentionsSinceNs"] = at
+            self.state["handledAtCursor"] = []
+        self.state["handledAtCursor"] = [*self.state["handledAtCursor"], mention.get("id", "?")]
+
+    def reply(self, mention: dict[str, Any]) -> bool:
+        """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one.
+
+        Write-ahead: before posting, the state records which mention is being
+        answered and how many bot messages its thread already holds. If the
+        runner dies after the post but before the state moves on, the next try
+        finds one more bot message than recorded, returns False and posts
+        nothing. Earlier replies in the same thread never count, so a second
+        mention there still gets its own answer.
+        """
+        # Threads are one level deep: a reply goes to the thread's root.
+        root = mention.get("replyTo") or mention["id"]
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root)})", query=True)
+        if "mentionsSinceNs" not in self.committed:
+            # No state at all (first start, or lost): don't re-answer the past.
+            # A bot reply after the mention counts as its answer here.
+            at = to_int(mention["createdAt"])
+            if any(m.get("author") == EXPECTED_MEMBER and to_int(m.get("createdAt", 0)) > at
+                   for m in thread):
+                return False
+        bot_messages = sum(1 for m in thread if m.get("author") == EXPECTED_MEMBER)
+        inflight = self.state.get("inflight") or {}
+        if inflight.get("id") == mention.get("id") and bot_messages > to_int(inflight.get("botMessages", 0)):
+            return False
+        self.state["inflight"] = {"id": mention.get("id"), "botMessages": bot_messages}
+        self.save_state()
+        args = (f"({candid_text(RELEASE_CHANNEL)}, {candid_text(REPLY_TEXT)}, "
+                f"{candid_text(root)}, vec {{}}, \"\")")
+        res = self.call(OPEN_MESSAGING, "postMessage", args)
+        if not res.get("ok"):
+            raise CallError(f"postMessage refused: {res.get('message', '')}")
+        return True
+
+    def turn(self) -> str:
+        """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
+
+        Returns the journal note. With REPLY off, it only reads and reports.
+        """
+        acc = self.messaging_access()
+        if not acc.get("role"):
+            return "dry-run: no Open Messaging role yet, so nothing was read."
+        since = to_int(self.state.get("mentionsSinceNs", 0))
+        if "handledAtCursor" in self.state:
+            # Re-query the cursor's own timestamp (listMentions returns only
+            # createdAt > its argument): mentions there not yet handled stay due.
+            done_at_cursor = set(self.state["handledAtCursor"])
+            query_since = max(since - 1, 0)
+        else:
+            # No ids saved with the cursor (a state from before they were):
+            # everything at its timestamp counts as handled.
+            done_at_cursor = None
+            query_since = since
+        rows = self.call(OPEN_MESSAGING, "listMentions",
+                         f"({query_since} : int, {MENTIONS_PAGE} : nat)", query=True)
+
+        def due(r: dict[str, Any]) -> bool:
+            at = to_int(r.get("createdAt", 0))
+            if at != since:
+                return at > since
+            return done_at_cursor is not None and r.get("id") not in done_at_cursor
+
+        fresh = sorted((r for r in rows if due(r)),
+                       key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
+        handled: list[str] = []
+        ignored = skipped = left = already = 0
+        for i, r in enumerate(fresh):
+            if r.get("channelId") != RELEASE_CHANNEL:
+                ignored += 1  # DMs and any other channel: never processed
+            elif not is_person(r.get("author", "")):
+                skipped += 1  # never answer agents, integrations or itself: no loops
+            elif REPLY:
+                if len(handled) >= MAX_REPLIES_PER_TURN:
+                    left = len(fresh) - i  # the cursor stops here: next turn takes them
+                    break
+                if self.reply(r):
+                    handled.append(r.get("id", "?"))
+                else:
+                    already += 1
+                self.mark_handled(r)
+                self.state.pop("inflight", None)
+                # The reply is out: commit now, so it is never sent twice.
+                self.save_state()
+                continue
+            else:
+                handled.append(r.get("id", "?"))
+            # Other mentions are committed with the turn, once it is journaled.
+            self.mark_handled(r)
+        ids = ", ".join(handled[:10])
+        if REPLY:
+            note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
+        else:
+            note = f"dry-run: {len(handled)} new mention(s) in {RELEASE_CHANNEL}"
+        note += ((f" ({ids})" if ids else "")
+                 + (f"; {already} already answered in their thread" if already else "")
+                 + (f"; {skipped} from agents or integrations skipped" if skipped else "")
+                 + (f"; {ignored} elsewhere ignored" if ignored else "")
+                 + (f"; {left} left for the next turn" if left else ""))
+        note += "." if REPLY else ". Replies are off; nothing was posted."
+        # listMentions returns only the NEWEST mentions after the cursor, one
+        # page at most, and cannot page back. A full page may hide older ones
+        # that the cursor now moves past: say so in the journal.
+        if len(rows) >= MENTIONS_PAGE:
+            note += (f" The page was full ({len(rows)}): mentions older than these"
+                     " may not have been listed.")
+        return note
+
+    def iteration(self) -> int:
+        """Check in and, unless paused, take one turn. Returns seconds to sleep.
+
+        Raises on a failed canister call outside the turn itself; `run` backs off.
+        """
+        ci = self.check_in()
+        if not ci.get("ok"):
+            self.log(f"Not checked in: {ci.get('message', '')}")
+            return NOT_LINKED_SLEEP_S
+        spec = first(ci.get("spec", [])) or {}
+        interval = parse_schedule(spec.get("schedule", ""))
+        if spec.get("paused"):
+            self.log("Paused in Open Agents; sleeping.")
+            return min(interval, 900)
+        begin = self.call(OPEN_AGENTS, "agentBeginTurn")
+        if not begin.get("ok"):
+            self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
+            return interval
+        # Mentions not answered are committed only once the turn is journaled: if
+        # journaling fails, the next turn sees them again. A failure rolls back
+        # to the state on disk, which already holds every reply that went out.
+        try:
+            try:
+                note = self.turn()
+                kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
+            except Exception as exc:  # report, never crash the loop
+                self.state = dict(self.committed)
+                # Full detail in the runner's own log; the journal gets no response data.
+                self.log(f"Turn failed: {str(exc)[:300]}")
+                note = f"turn failed: {journal_reason(exc)}"
+                kind = "error"
+            try:
+                appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
+                if not appended.get("ok"):
+                    raise CallError(f"journalAppend refused: {appended.get('message', '')}")
+            except Exception:
+                self.state = dict(self.committed)
+                raise
+            self.save_state()
+            beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
+            if not beat.get("ok"):
+                self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
+        finally:
+            # A begun turn is always ended, so Open Agents schedules the next one.
+            next_ns = self.now_ns() + interval * 1_000_000_000
+            try:
+                ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
+                if not ended.get("ok"):
+                    self.log(f"Open Agents refused to end the turn: {ended.get('message', '')}")
+            except Exception as exc:
+                self.log(f"Could not end the turn: {str(exc)[:300]}")
+        self.log(note)
+        return interval
+
+    def run(self, once: bool = False) -> None:
+        self.load_state()
+        failures = 0
+        while True:
+            try:
+                delay = self.iteration()
+                failures = 0
+            except Exception as exc:  # a transient failure must not stop the runner
+                failures += 1
+                delay = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+                self.log(f"Iteration failed ({failures} in a row), retrying in {delay}s: {str(exc)[:300]}")
+            if once:
+                return
+            self.sleep(delay)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("setup", help="first start: create the key, redeem the invite code, link")
+    sub.add_parser("status", help="show the bot's identity, spec and access")
+    run = sub.add_parser("run", help="run the dry-run loop")
+    run.add_argument("--once", action="store_true", help="one turn, then exit")
+    args = parser.parse_args(argv)
+
+    if args.command == "setup":
+        ensure_identity(IDENTITY)
+    bot = Bot(call=Dfx(IDENTITY).call)
+    if args.command == "setup":
+        ok = bot.setup(lambda: getpass.getpass("Invite code (hidden, never stored): "))
+        if ok:
+            bot.status()
+        return 0 if ok else 1
+    if args.command == "status":
+        bot.status()
+        return 0
+    bot.run(once=args.once)
+    return 0
+
+
+def ensure_identity(name: str) -> None:
+    """Create the bot's dfx identity if it does not exist. Never touches the default."""
+    listed = subprocess.run([DFX, "identity", "list"], capture_output=True, text=True, check=True)
+    names = {line.strip().rstrip(" *") for line in listed.stdout.splitlines()}
+    if name not in names:
+        subprocess.run([DFX, "identity", "new", name, "--storage-mode", "plaintext"], check=True)
+    principal = subprocess.run([DFX, "identity", "get-principal", "--identity", name],
+                               capture_output=True, text=True, check=True).stdout.strip()
+    print(f"Bot key: dfx identity '{name}', principal {principal}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
