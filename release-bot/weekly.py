@@ -20,7 +20,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 QUESTION_PREFIX = "This week's release candidate is cut"
 CLOSING_PREFIX = "Requests for this week are closed"
@@ -48,6 +48,30 @@ def week_of(now: dt.datetime) -> dt.date | None:
     if now.weekday() == 4 and now.hour < CLOSE_HOUR_UTC:
         return now.date() - dt.timedelta(days=1)
     return None
+
+
+def last_thursday(day: dt.date) -> dt.date:
+    """The latest Thursday on or before `day`."""
+    return day - dt.timedelta(days=(day.weekday() - 3) % 7)
+
+
+# Each answer ends with the id of the reply it answers, so the thread itself
+# records which replies are answered (crashes, lost state, deleted replies).
+ANSWER_REF_RE = re.compile(r"\(re ([A-Za-z0-9-]+)\)\s*\Z")
+
+
+def answer_ref(reply_id: str) -> str:
+    return f"(re {reply_id})"
+
+
+def answered_ids(bot_texts: Iterable[str]) -> set[str]:
+    """The reply ids named by the bot's answers in a thread."""
+    found: set[str] = set()
+    for text in bot_texts:
+        m = ANSWER_REF_RE.search(text)
+        if m:
+            found.add(m.group(1))
+    return found
 
 
 def closes_at(week: dt.date) -> dt.datetime:

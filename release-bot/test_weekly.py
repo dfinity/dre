@@ -72,6 +72,15 @@ class HelpersTest(unittest.TestCase):
         self.assertIsNone(weekly.week_of(dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC)))
         self.assertIsNone(weekly.week_of(dt.datetime(2026, 12, 2, 23, 0, tzinfo=UTC)))
 
+    def test_last_thursday(self) -> None:
+        self.assertEqual(weekly.last_thursday(THU), THU)
+        self.assertEqual(weekly.last_thursday(dt.date(2026, 12, 9)), THU)  # Wednesday
+        self.assertEqual(weekly.last_thursday(dt.date(2026, 12, 2)), dt.date(2026, 11, 26))
+
+    def test_answered_ids(self) -> None:
+        self.assertEqual(weekly.answered_ids(["x (re MSG-1)", "no ref", "(re MSG-1) in the middle",
+                                              weekly.CLOSING_TEXT, "y (re MSG-22)\n"]), {"MSG-1", "MSG-22"})
+
     def test_closes_at(self) -> None:
         self.assertEqual(weekly.closes_at(THU), dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
 
@@ -271,19 +280,78 @@ class WeeklyThreadTest(unittest.TestCase):
                         "text": "we need the heap limits change"}]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
         bot.turn()
-        self.assertIn(release_bot.candid_text(weekly.NO_PR_TEXT), self.posts(fake)[0])
+        post = self.posts(fake)[0]
+        self.assertIn(weekly.NO_PR_TEXT + " (re MSG-1)", post)  # the answer names the reply
 
     def test_no_second_answer_after_a_crash(self) -> None:
-        # The write-ahead marker was saved, then the answer went out, then a crash.
-        self.open_week(inflight={"id": "MSG-1", "botMessages": 0})
+        # The answer to MSG-1 went out, then a crash before the state was saved.
+        self.open_week()
         self.thread = [
             {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "text": "#1234"},
-            {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3, "text": "..."},
+            {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3,
+             "text": "#1234 is already in it. (re MSG-1)"},
         ]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
         bot.turn()
         self.assertEqual(self.posts(fake), [])
         self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1"])
+
+    def test_adopting_the_thread_after_lost_state_keeps_its_answers(self) -> None:
+        q_at = ns(dt.datetime(2026, 12, 3, 3, 30, tzinfo=UTC))
+        self.channel = [{"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": q_at,
+                         "text": weekly.question_text(RC)}]
+        self.thread = [
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 1, "text": "x"},
+            {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": q_at + 2,
+             "text": f"{weekly.NO_PR_TEXT} (re MSG-1)"},
+            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 3, "text": "y"},
+        ]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))  # no state file
+        bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertIn("(re MSG-2)", posts[0])
+        self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1", "MSG-2"])
+
+    def test_after_the_cutoff_a_lost_state_still_closes_the_thread(self) -> None:
+        q_at = ns(dt.datetime(2026, 12, 3, 3, 30, tzinfo=UTC))
+        self.channel = [{"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": q_at,
+                         "text": weekly.question_text(RC)}]
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            {"channelId": "CH-0465", "id": "MSG-L", "author": "M-8000342", "replyTo": "MSG-Q",
+             "createdAt": q_at + 99}]
+        bot, fake, gh = self.bot(dt.datetime(2026, 12, 4, 15, 0, tzinfo=UTC))  # no state file
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)
+        self.assertIn(release_bot.candid_text(weekly.CLOSING_TEXT), posts[0])
+        self.assertEqual(bot.state["weekly"]["root"], "MSG-Q")
+        self.assertTrue(bot.state["weekly"]["closed"])
+        self.assertIn("1 in the weekly thread", note)  # its late mention stays quiet
+        self.assertEqual(gh.paths, [])  # no new question, no GitHub calls
+        bot2, fake2, _ = self.bot(dt.datetime(2026, 12, 4, 16, 0, tzinfo=UTC))
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+        self.assertNotIn("listMessages", fake2.methods())  # it doesn't search again
+
+    def test_after_the_cutoff_with_no_question_it_stays_quiet(self) -> None:
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 8, 12, 0, tzinfo=UTC))  # Tuesday, no state
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(bot.state["weekly"], {"week": "2026-12-03", "root": "", "rc": "",
+                                               "answered": [], "closed": True})
+
+    def test_no_answer_once_the_cutoff_passes_mid_turn(self) -> None:
+        self.open_week()
+        self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "#1234"}]
+        gh = github(prs={1234: MERGED}, compare={"abc123": "behind"})
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 13, 59, tzinfo=UTC), gh)
+        times = iter([dt.datetime(2026, 12, 4, 13, 59, tzinfo=UTC), dt.datetime(2026, 12, 4, 14, 0, 1, tzinfo=UTC)])
+        bot.now = lambda: next(times)  # GitHub was slow: the answer is ready only after 14:00
+        bot.turn()
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(bot.state["weekly"]["answered"], [])
 
     def test_a_deleted_reply_does_not_swallow_a_new_one(self) -> None:
         # MSG-1 was answered (MSG-A1), then deleted; MSG-2 is new and must get its own answer.

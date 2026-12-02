@@ -396,21 +396,28 @@ class Bot:
         raise CallError("could not page back far enough to find this week's question",
                         safe="weekly question search ran out of pages")
 
+    def close_if_due(self, w: dict[str, Any], now: dt.datetime) -> str:
+        """Close `w`'s thread once its window has passed. Idempotent."""
+        if not w.get("root") or w.get("closed") or now < weekly.closes_at(dt.date.fromisoformat(w["week"])):
+            return ""
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
+        # Posted just before a crash? Then it's already closed.
+        if not any(m.get("author") == EXPECTED_MEMBER
+                   and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
+            self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
+        w["closed"] = True
+        self.state["weekly"] = dict(w)
+        self.save_state()
+        return f"closed the {w['week']} thread"
+
     def weekly_turn(self) -> str:
         """Ask, answer and close the weekly thread. Returns a journal fragment."""
         now = self.now()
         w: dict[str, Any] = dict(self.state.get("weekly") or {})
         parts: list[str] = []
-        if w and not w.get("closed") and now >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
-            thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
-            # Posted just before a crash? Then it's already closed.
-            if not any(m.get("author") == EXPECTED_MEMBER
-                       and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
-                self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
-            w["closed"] = True
-            self.state["weekly"] = w
-            self.save_state()
-            parts.append(f"closed the {w['week']} thread")
+        closed = self.close_if_due(w, now)  # an earlier week's thread, or this one's
+        if closed:
+            parts.append(closed)
         week = weekly.week_of(now)
         if week is not None and w.get("week") != week.isoformat():
             rc = self.github.rc_branch(week)
@@ -423,46 +430,58 @@ class Bot:
             w = {"week": week.isoformat(), "root": root, "rc": rc, "answered": [], "closed": False}
             self.state["weekly"] = w
             self.save_state()
-        if week is not None and w and not w.get("closed"):
+        elif week is None:
+            # Outside the request window. After a lost state, adopt the last
+            # week's thread (never ask anew) so it gets closed and keeps its
+            # mentions; with no thread found, remember that and stop looking.
+            recent = weekly.last_thursday(now.date())
+            if w.get("week") != recent.isoformat():
+                root = self.find_question(recent)
+                w = {"week": recent.isoformat(), "root": root or "", "rc": "", "answered": [],
+                     "closed": root is None}
+                self.state["weekly"] = w
+                self.save_state()
+                if root:
+                    parts.append(f"found the {recent} thread")
+                    closed = self.close_if_due(w, now)
+                    if closed:
+                        parts.append(closed)
+        if week is not None and w.get("root") and not w.get("closed"):
             answered = self.answer_thread(w)
             parts.append(f"answered {answered} reply(ies) in the {w['week']} thread")
         return "; ".join(parts)
 
     def answer_thread(self, w: dict[str, Any]) -> int:
-        """Answer the new replies in the weekly thread, oldest first. Returns how many."""
+        """Answer the new replies in the weekly thread, oldest first. Returns how many.
+
+        Each answer names the reply it answers (weekly.answer_ref), so the thread
+        itself records which replies are answered: after a crash, a lost state or
+        a deleted reply, the bot reads that instead of answering twice.
+        """
         thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
         replies = sorted((m for m in thread if m.get("replyTo") == w["root"] and not m.get("deleted")),
                          key=lambda m: (to_int(m.get("createdAt", 0)), str(m.get("id", ""))))
         people = [m for m in replies if is_person(m.get("author", ""))]
-        bot_messages = sum(1 for m in thread if m.get("author") == EXPECTED_MEMBER)
-        done = list(w.get("answered", []))
-        # Write-ahead, as for mentions: before each answer the state records
-        # which reply is being answered and how many bot messages the thread
-        # holds. One more bot message than that means the answer went out just
-        # before a crash: record it instead of answering twice.
-        inflight = w.pop("inflight", None) or {}
-        if (inflight.get("id") and inflight["id"] not in done
-                and bot_messages > to_int(inflight.get("botMessages", 0))):
-            done.append(str(inflight["id"]))
+        answered_in_thread = weekly.answered_ids(
+            str(m.get("text", "")) for m in thread if m.get("author") == EXPECTED_MEMBER)
+        done = list(dict.fromkeys([*w.get("answered", []), *sorted(answered_in_thread)]))
+        closes = weekly.closes_at(dt.date.fromisoformat(w["week"]))
         count = 0
         for m in (m for m in people if m.get("id") not in done):
             if self.replies_left <= 0:
                 break  # the turn's reply budget is spent: the rest wait
+            # The reply's text is untrusted: only PR numbers are read from it.
+            text = weekly.answer_text(str(m.get("text", "")), w["rc"], self.github)
+            if self.now() >= closes:
+                break  # GitHub can be slow: never answer after the cutoff
+            self.post(f"{text} {weekly.answer_ref(str(m['id']))}", reply_to=w["root"])
+            done.append(str(m["id"]))
             w["answered"] = list(done)
-            w["inflight"] = {"id": m.get("id"), "botMessages": bot_messages}
             self.state["weekly"] = dict(w)
             self.save_state()
-            # The reply's text is untrusted: only PR numbers are read from it.
-            self.post(weekly.answer_text(str(m.get("text", "")), w["rc"], self.github), reply_to=w["root"])
-            bot_messages += 1
-            done.append(str(m["id"]))
-            w.pop("inflight", None)
-            w["answered"] = list(done)
-            self.state["weekly"] = dict(w)
-            self.save_state()  # this answer is out: never send it twice
             self.replies_left -= 1
             count += 1
-        if w.get("answered") != done or "inflight" in (self.state.get("weekly") or {}):
+        if w.get("answered") != done:
             w["answered"] = list(done)
             self.state["weekly"] = dict(w)
             self.save_state()
