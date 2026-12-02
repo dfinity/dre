@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "release-index.yaml"
+      - "feature-builds.yaml"
+      - "feature-owners.yaml"
+      - "scripts/feature_builds_check.py"
       - "replica-releases/**"
       - "hostos-releases/**"
       - "release-controller/**"
@@ -26,3 +29,7 @@ jobs:
           rye sync
           export PYTHONPATH=$PWD/release-controller
           rye run python3 scripts/release_index_ci_check.py --repo-path /home/runner/.cache
+      - name: Check feature builds and their owners
+        run: |
+          export PYTHONPATH=$PWD/release-controller
+          rye run python3 scripts/feature_builds_check.py

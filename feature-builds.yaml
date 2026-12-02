@@ -1,0 +1,27 @@
+# Feature builds of the weekly IC OS release, besides `base`.
+#
+# Entries are added by pull request, normally by the release bot, and only
+# after a member listed in feature-owners.yaml confirmed the request in
+# #eng-release on Open Messaging. Every Thursday up to `until`, the release
+# planner cuts rc--<date>_<hh-mm>-<name> from the pinned commits, and the
+# weekly rollout deploys that build to the target subnets.
+#
+# CI (scripts/feature_builds_check.py) rejects an entry with an unknown or
+# reused name, an unknown subnet, a subnet already in another build, an
+# `until` that is not a Thursday or has passed, or an unlisted confirmer.
+# Remove an entry once its `until` has passed.
+#
+# builds:
+#   - name: enable-heap-limits        # 1-41 of [a-z0-9-]; "base" is reserved
+#     pr: 1234                        # the dfinity/ic pull request
+#     commits:                        # pinned when the owner confirmed
+#       - f80a8c35b50d6b155be5ba3a8803f68162d5c52a
+#     targets:
+#       subnets:                      # full ids; a subnet is in one build at most
+#         - shefu-t3kr5-t5q3w-mqmdq-jabyv-vyvtf-cyyey-3kmo4-toyln-emubw-4qe
+#       engines: []                   # not supported yet
+#     until: 2026-12-17               # the last Thursday the build ships
+#     confirmed_by: M-8000342         # Open Team member id of the confirmer
+#     confirmed_at: 2026-11-24T10:42:00Z
+#     thread: <Open Messaging id of the confirming message>
+builds: []

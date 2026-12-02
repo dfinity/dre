@@ -1,0 +1,11 @@
+# Who may confirm a feature build request (feature-builds.yaml), per team.
+#
+# Members are Open Team member ids (M-...): the author id Open Messaging shows
+# on a message. The release bot checks the confirming reply's author against
+# this list in code, never against what the conversation claims. Agents
+# (A-...) cannot confirm.
+#
+# teams:
+#   consensus:
+#     - M-8000342
+teams: {}
