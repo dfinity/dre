@@ -213,3 +213,24 @@ def test_target_subnets() -> None:
     data = {"builds": [build(), build(name="x", targets={"subnets": [IO67A]}), "junk"]}
     assert feature_builds.target_subnets(data) == {SHEFU, IO67A}
     assert feature_builds.target_subnets({"builds": []}) == set()
+
+
+@pytest.mark.parametrize(
+    "overrides, fragment",
+    [
+        ({"name": "base\n"}, "name must be"),
+        ({"name": "enable-heap-limits\n"}, "name must be"),
+        ({"team": "consensus\n"}, "team must be"),
+        ({"commits": ["f80a8c35b50d6b155be5ba3a8803f68162d5c52a\n"]}, "full 40-character"),
+        ({"confirmed_by": OWNER + "\n"}, "confirmed_by must be"),
+        ({"targets": {"subnets": [SHEFU + "\n"], "engines": []}}, "not a full subnet id"),
+    ],
+)
+def test_a_trailing_newline_is_not_accepted(overrides: dict[str, typing.Any], fragment: str) -> None:
+    errors = errors_for(build(**overrides))
+    assert any(fragment in e for e in errors), errors
+
+
+def test_owner_ids_with_a_trailing_newline_are_rejected() -> None:
+    _, errors = feature_builds.check_owners({"teams": {"consensus": [OWNER + "\n"]}})
+    assert any("not an Open Team member id" in e for e in errors), errors

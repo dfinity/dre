@@ -18,15 +18,15 @@ import datetime
 import re
 import typing
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
-TEAM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
-COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}\Z")
+TEAM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}\Z")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
 # A person's Open Team member id, the author id Open Messaging shows on a
 # message. Agents have A-... ids and may never confirm a request.
-MEMBER_RE = re.compile(r"^M-[0-9]+$")
-AGENT_RE = re.compile(r"^A-[0-9]+$")
+MEMBER_RE = re.compile(r"^M-[0-9]+\Z")
+AGENT_RE = re.compile(r"^A-[0-9]+\Z")
 # A subnet principal in text form: ten groups of five characters, then three.
-SUBNET_RE = re.compile(r"^(?:[a-z2-7]{5}-){10}[a-z2-7]{3}$")
+SUBNET_RE = re.compile(r"^(?:[a-z2-7]{5}-){10}[a-z2-7]{3}\Z")
 
 # `base` is the release index's name for the build without features.
 RESERVED_NAMES = frozenset({"base"})
