@@ -686,13 +686,13 @@ class Bot:
                      " may not have been listed.")
         return note
 
-    def iteration(self, heartbeat: bool = True, next_in_s: float | None = None) -> int:
+    def iteration(self, heartbeat: bool = True, next_run_ns: int | None = None) -> int:
         """Check in and, unless paused, take one turn. Returns the spec's interval in seconds.
 
         Raises on a failed canister call outside the turn itself; `run` backs off.
         Early turns (someone is waiting) skip the heartbeat, a journal write, and
-        pass `next_in_s`: the scheduled turn stays when it was, and Open Agents
-        is told so. Otherwise the next run is reported one interval from now.
+        pass `next_run_ns`, the scheduled turn's time: it stays when it was, and
+        Open Agents is told so. Otherwise the next run is one interval from now.
         """
         ci = self.check_in()
         if not ci.get("ok"):
@@ -734,7 +734,7 @@ class Bot:
                     self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
         finally:
             # A begun turn is always ended, so Open Agents schedules the next one.
-            next_ns = self.now_ns() + int((interval if next_in_s is None else next_in_s) * 1_000_000_000)
+            next_ns = next_run_ns if next_run_ns is not None else self.now_ns() + interval * 1_000_000_000
             try:
                 ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
                 if not ended.get("ok"):
@@ -784,7 +784,9 @@ class Bot:
                     else:
                         # An early turn leaves the schedule alone: the scheduled
                         # turn and its heartbeat still come when they were due.
-                        self.iteration(heartbeat=False, next_in_s=max(next_turn - self.clock(), 0))
+                        # The scheduled time as a fixed point, so a slow turn reports it unchanged.
+                        due_ns = self.now_ns() + int(max(next_turn - self.clock(), 0) * 1_000_000_000)
+                        self.iteration(heartbeat=False, next_run_ns=due_ns)
                     failures = 0
                     backoff = None
                 except Exception as exc:  # a transient failure must not stop the runner

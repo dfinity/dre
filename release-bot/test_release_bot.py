@@ -470,9 +470,9 @@ class PollTest(unittest.TestCase):
         begun: list[float] = []
         real_iteration = bot.iteration
 
-        def iteration(heartbeat: bool = True, next_in_s: float | None = None) -> int:
+        def iteration(heartbeat: bool = True, next_run_ns: int | None = None) -> int:
             begun.append(clock.t)
-            return real_iteration(heartbeat, next_in_s)
+            return real_iteration(heartbeat, next_run_ns)
 
         bot.iteration = iteration  # type: ignore[method-assign]
         bot.has_news = lambda: True  # type: ignore[method-assign]
@@ -497,6 +497,26 @@ class PollTest(unittest.TestCase):
         self.assertEqual(ends[0], f"(opt ({1_000 + 3600 * 1_000_000_000} : int))")
         # The early turn at 600 s says the next run is still at 3600 s: 3000 s away.
         self.assertEqual(ends[1], f"(opt ({1_000 + 3000 * 1_000_000_000} : int))")
+
+    def test_a_slow_early_turn_reports_the_same_scheduled_run(self) -> None:
+        clock = FakeClock()
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+
+        def slow_access(_args: str) -> Any:
+            if clock.t >= 600:
+                clock.t += 120  # the early turn's reads take two minutes
+            return {"memberId": [EXPECTED_MEMBER], "role": "member"}
+
+        fake = FakeCanisters(answers)
+        bot = Bot(call=fake, clock=clock.now, now_ns=lambda: int(clock.t * 1_000_000_000),
+                  log=lambda _m: None, state_file=self.dir / "state.json")
+        bot.has_news = lambda: 600 <= clock.t < 700  # type: ignore[method-assign]
+        answers[(OPEN_MESSAGING, "myAccess")] = slow_access
+        self.run_until(bot, clock, 800)
+        ends = [args for _, m, args in fake.calls if m == "agentEndTurn"]
+        self.assertEqual(len(ends), 2)
+        # Both the first turn and the slow early one report the run due at 3600 s.
+        self.assertEqual(ends, [f"(opt ({3600 * 1_000_000_000} : int))"] * 2)
 
     def test_scheduled_turns_count_in_the_journal_budget(self) -> None:
         clock = FakeClock()
