@@ -24,7 +24,7 @@ Guardrails:
 - **No duplicates.** The cursor is saved as soon as a reply is out, so a later failure in the turn can't send it twice.
 - **Off switches.** Pause the agent in Open Agents, or set `RELEASE_BOT_REPLY=0` to read and report without posting.
 
-It contains no code that calls the AI, votes, merges or proposes. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
+It calls the AI only for DRE's instructions (below), never votes, merges or submits proposals. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
 
 ## The weekly feature-build thread (off by default)
 
@@ -37,6 +37,30 @@ With `RELEASE_BOT_THREAD=1`, the bot also runs the week's feature-build thread i
 It finds the release candidate with `git ls-remote`, which doesn't count against GitHub's API limit, and checks PRs through GitHub's public API, unauthenticated (60 requests an hour, shared with whatever else runs on the cluster) unless `GITHUB_TOKEN` is set. When a PR can't be checked, the answer says so. Only PR numbers are taken from replies: their text is never echoed or journaled. Answers are counted in the state as they go out, and a crash between posting and saving is caught by counting the bot's answers in the thread.
 
 It is off until the feature teams agree to the Thursday-to-Friday-afternoon window.
+
+## This week's base release (off by default)
+
+With `RELEASE_BOT_BASE=1` (and the weekly thread on), the bot also takes the step DRE did by hand every Thursday: adding the release candidate's base to `release-index.yaml` (`release.py`).
+
+- It watches **Release Testing** (`dfinity/ic`'s `release-testing.yml`) on the RC branch, at most every 10 minutes. Only the latest run counts, and only for the commit at the branch's tip.
+- **Red:** it says so in the weekly thread, once per failed attempt, and waits.
+- **Green:** with `GITHUB_TOKEN` (contents and pull-request write on `dfinity/dre`), it opens the PR adding the four-line entry and turns on auto-merge, then says so in the thread. The release controller takes it from there. Without a token it says base is ready, once, and DRE adds it.
+- It stops at Sunday 18:00 UTC, when Airflow computes the week's rollout, and does nothing if `rc_name` is already in the index.
+
+## DRE's instructions
+
+Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI (`agentThink`, metered against the agent's daily budget) to map the message to one action, then does it with its own checks:
+
+| Action | What the bot does |
+| --- | --- |
+| `status` | looks at Release Testing now and reports where the week stands |
+| `register_base` | adds base as soon as Release Testing is green (never while it's red) |
+| `hold_base` / `resume_base` | stops or restarts the base step for this week |
+| `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
+| `check_prs` | the weekly PR check |
+| `none` | a short answer |
+
+Only the operator's message reaches the AI, quoted as data; facts come from the bot's own checks. A failed AI call (budget spent) gets an answer saying so, not a retry.
 
 ## Commands
 
@@ -62,6 +86,9 @@ Environment variables:
 | `RELEASE_BOT_THREAD` | `0` | `1` runs the weekly feature-build thread |
 | `RELEASE_BOT_CLOSE_HOUR_UTC` | `14` | the hour (UTC) on Friday when requests close |
 | `RELEASE_BOT_POLL_S` | `60` | seconds between looks for news between turns (at least 15) |
+| `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |
+| `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions |
+| `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |
 
 ## Container
@@ -77,7 +104,8 @@ The deployment for `dm1-dre1` is `bases/apps/release-bot` in `dfinity-ops/k8s`.
 
 ## What it still needs
 
-- **Security sign-off on AI use** before any turn calls `agentThink`; until then replies are a fixed acknowledgement.
+- **Security sign-off on AI use** before `RELEASE_BOT_OPERATORS` is set in the deployment. With it empty, no turn calls `agentThink`: standing instructions can only be added through it.
+- **A GitHub token** for `dfinity/dre` (contents and pull requests: write), so the base step opens its PR instead of asking DRE to.
 - The request tools: confirming a build in the thread and opening the `feature-builds.yaml` PR. Until then the weekly thread only informs, and DRE confirms.
 
 The Open Messaging grant is in place (approved 2026-12-02): the agent is a member of `#eng-release` and sees no other channel.
