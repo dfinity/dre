@@ -33,11 +33,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
 
+import hook
 import release
 import think
 import weekly
@@ -82,6 +84,10 @@ BASE_CHECK_S = 600
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
+# Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
+# hook's signing secret is mounted. Without it the bot only polls.
+HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
+HOOK_PORT = int(os.environ.get("RELEASE_BOT_HOOK_PORT", "8080"))
 STATE_FILE = Path(
     os.environ.get("RELEASE_BOT_STATE", Path.home() / ".config/release-bot/state.json")
 )
@@ -248,7 +254,8 @@ class Dfx:
 @dataclass
 class Bot:
     call: Callable[..., Any]
-    sleep: Callable[[float], None] = time.sleep
+    # None: wait on `wake` (the webhook cuts the wait short). Tests pass their own.
+    sleep: Callable[[float], None] | None = None
     now_ns: Callable[[], int] = time.time_ns
     log: Callable[[str], None] = print
     state_file: Path = STATE_FILE
@@ -261,6 +268,8 @@ class Bot:
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
     # Seconds for scheduling turns; only differences matter.
     clock: Callable[[], float] = time.monotonic
+    # Set by the webhook listener (hook.py) when a signed delivery arrives.
+    wake: threading.Event = field(default_factory=threading.Event)
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -1085,6 +1094,16 @@ class Bot:
         self.log(note)
         return interval
 
+    def pause(self, seconds: float) -> bool:
+        """Wait up to `seconds`. True when the webhook woke the bot in the meantime."""
+        if self.sleep is not None:
+            self.sleep(seconds)
+        else:
+            self.wake.wait(seconds)
+        woke = self.wake.is_set()
+        self.wake.clear()
+        return woke
+
     def run(self, once: bool = False) -> None:
         """Take a turn on the spec's schedule, and early when someone is waiting.
 
@@ -1107,6 +1126,7 @@ class Bot:
             early_writes = (len(early_turns) + 1) * EARLY_TURN_WRITES
             return scheduled_writes + early_writes <= JOURNAL_WRITES_PER_HOUR
 
+        woken = False  # a webhook arrived and no look has answered it yet
         while True:
             now = self.clock()
             scheduled = now >= next_turn
@@ -1114,6 +1134,7 @@ class Bot:
             if (not scheduled and failures == 0
                     and (last_turn is None or now - last_turn >= MIN_TURN_GAP_S)
                     and budget_allows_early(now)):
+                woken = False  # this look answers it
                 try:
                     early = self.has_news()
                 except Exception as exc:  # reads only: the scheduled turn still comes
@@ -1145,7 +1166,12 @@ class Bot:
                     next_turn = after + interval
                 if once:
                     return
-            self.sleep(max(min(POLL_S, next_turn - self.clock()), 1))
+            wait = min(POLL_S, next_turn - self.clock())
+            if woken and last_turn is not None:
+                # Woken while the last turn was too recent: look as soon as the gap allows.
+                wait = min(wait, MIN_TURN_GAP_S - (self.clock() - last_turn))
+            if self.pause(max(wait, 1)):
+                woken = True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1168,8 +1194,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         bot.status()
         return 0
+    if not args.once:
+        start_hook(bot)
     bot.run(once=args.once)
     return 0
+
+
+def start_hook(bot: Bot) -> None:
+    """Listen for Open Messaging's webhook when its signing secret is mounted."""
+    if not HOOK_SECRET_FILE:
+        bot.log("hook: no RELEASE_BOT_HOOK_SECRET_FILE; polling only.")
+        return
+    try:
+        secret = Path(HOOK_SECRET_FILE).read_text().strip()
+    except OSError as exc:
+        bot.log(f"hook: secret unreadable ({type(exc).__name__}); polling only.")
+        return
+    if not secret:
+        bot.log("hook: secret file is empty; polling only.")
+        return
+    hook.Hook(secret, bot.wake, log=bot.log).serve(HOOK_PORT)
 
 
 def ensure_identity(name: str) -> None:

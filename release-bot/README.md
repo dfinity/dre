@@ -47,6 +47,10 @@ With `RELEASE_BOT_BASE=1` (and the weekly thread on), the bot also takes the ste
 - **Green:** with `GITHUB_TOKEN` (contents and pull-request write on `dfinity/dre`), it opens the PR adding the four-line entry and turns on auto-merge, then says so in the thread. The release controller takes it from there. Without a token it says base is ready, once, and DRE adds it.
 - It stops at Sunday 18:00 UTC, when Airflow computes the week's rollout, and does nothing if `rc_name` is already in the index.
 
+## Woken by Open Messaging (optional)
+
+With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HOOK_PORT` (8080) for Open Messaging's outgoing webhook on #eng-release (`hook.py`), so it answers within seconds instead of within a minute. A delivery must carry a valid `x-msg-signature` (HMAC-SHA256 over `"<x-msg-timestamp>.<body>"` with the hook's secret) and a timestamp within 5 minutes. It only wakes the loop: the body is never parsed, kept or logged, and the bot reads its mentions itself, so a request carries no authority. Early turns stay at least 75 s apart; a wake inside that gap is answered as soon as it ends. Polling every minute continues as a fallback.
+
 ## DRE's instructions
 
 Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI (`agentThink`, metered against the agent's daily budget) to map the message to one action, then does it with its own checks:
@@ -86,6 +90,8 @@ Environment variables:
 | `RELEASE_BOT_THREAD` | `0` | `1` runs the weekly feature-build thread |
 | `RELEASE_BOT_CLOSE_HOUR_UTC` | `14` | the hour (UTC) on Friday when requests close |
 | `RELEASE_BOT_POLL_S` | `60` | seconds between looks for news between turns (at least 15) |
+| `RELEASE_BOT_HOOK_SECRET_FILE` | (none) | the Open Messaging webhook's signing secret; set, the bot listens for the webhook |
+| `RELEASE_BOT_HOOK_PORT` | `8080` | where the webhook listener listens |
 | `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |
 | `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
