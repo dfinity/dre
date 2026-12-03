@@ -235,7 +235,7 @@ class WeeklyThreadTest(unittest.TestCase):
     def test_still_answers_on_friday_morning(self) -> None:
         self.open_week()
         self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
-                        "text": "no PR yet"}]
+                        "text": "no PR yet", "mentions": [EXPECTED_MEMBER]}]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 4, 11, 0, tzinfo=UTC))
         bot.turn()
         self.assertEqual(len(self.posts(fake)), 1)
@@ -295,14 +295,49 @@ class WeeklyThreadTest(unittest.TestCase):
         bot2.turn()
         self.assertEqual(self.posts(fake2), [])
 
-    def test_a_reply_without_a_pr_gets_the_how_to(self) -> None:
+    def test_a_mention_without_a_pr_gets_the_how_to(self) -> None:
         self.open_week()
         self.thread = [{"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
-                        "text": "we need the heap limits change"}]
+                        "text": "@Release Agent can you move on with base?", "mentions": [EXPECTED_MEMBER]}]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
         bot.turn()
         post = self.posts(fake)[0]
         self.assertIn(weekly.NO_PR_TEXT + " (re MSG-1)", post)  # the answer names the reply
+
+    def test_people_talking_to_each_other_get_no_answer(self) -> None:
+        self.open_week()
+        self.thread = [
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
+             "text": "The release is not green though"},
+            {"id": "MSG-2", "author": "M-8000999", "replyTo": "MSG-Q", "createdAt": 3,
+             "text": "we need https://github.com/dfinity/ic/pull/1234"},
+        ]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        note = bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # only the reply that names a PR
+        self.assertIn("(re MSG-2)", posts[0])
+        self.assertIn("answered 1 reply(ies)", note)
+        # The chat is read: a later turn doesn't look at it again.
+        self.assertEqual(bot.state["weekly"]["answered"], ["MSG-1", "MSG-2"])
+
+    def test_news_is_a_reply_to_answer_or_a_due_closing(self) -> None:
+        self.open_week()
+        self.answers[(OPEN_MESSAGING, "listMentions")] = []
+        chat = {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "text": "not green"}
+        self.thread = [chat]
+        bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
+        self.assertFalse(bot.has_news())  # people talking: nothing to answer
+        self.thread = [chat, {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 3,
+                              "text": "#1234"}]
+        self.assertTrue(bot.has_news())
+        self.assertNotIn("postMessage", fake.methods())  # looking is read-only
+        self.thread = [{"id": "MSG-3", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 4,
+                        "text": "hi", "mentions": [EXPECTED_MEMBER]}]
+        self.assertTrue(bot.has_news())
+        self.thread = [chat]
+        closing, _, _ = self.bot(dt.datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
+        self.assertTrue(closing.has_news())  # time to close the thread
 
     def test_no_second_answer_after_a_crash(self) -> None:
         # The answer to MSG-1 went out, then a crash before the state was saved.
@@ -322,10 +357,10 @@ class WeeklyThreadTest(unittest.TestCase):
         self.channel = [{"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": q_at,
                          "text": weekly.question_text(RC)}]
         self.thread = [
-            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 1, "text": "x"},
+            {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 1, "text": "x", "mentions": [EXPECTED_MEMBER]},
             {"id": "MSG-A", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": q_at + 2,
              "text": f"{weekly.NO_PR_TEXT} (re MSG-1)"},
-            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 3, "text": "y"},
+            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": q_at + 3, "text": "y", "mentions": [EXPECTED_MEMBER]},
         ]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))  # no state file
         bot.turn()
@@ -424,7 +459,7 @@ class WeeklyThreadTest(unittest.TestCase):
         self.channel = [{"id": "MSG-Q", "author": EXPECTED_MEMBER, "replyTo": "", "createdAt": q_at,
                          "text": weekly.question_text(RC)}]
         reply = {"channelId": "CH-0465", "id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q",
-                 "createdAt": q_at + 5, "text": "@Release Agent no PR yet"}
+                 "createdAt": q_at + 5, "text": "@Release Agent no PR yet", "mentions": [EXPECTED_MEMBER]}
         self.thread = [reply]
         self.answers[(OPEN_MESSAGING, "listMentions")] = [reply]
         down = FakeGitHub({REFS: weekly.GitHubError("HTTP 403")})  # GitHub is unreachable
@@ -457,7 +492,7 @@ class WeeklyThreadTest(unittest.TestCase):
     def test_a_post_that_fails_still_uses_the_budget(self) -> None:
         self.open_week()
         self.thread = [{"id": "MSG-W", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2,
-                        "text": "no PR"}]
+                        "text": "no PR", "mentions": [EXPECTED_MEMBER]}]
         self.answers[(OPEN_MESSAGING, "listMentions")] = [
             {"channelId": "CH-0465", "id": f"MSG-M{i}", "author": "M-8000342", "replyTo": "",
              "createdAt": 100 + i} for i in range(5)]
@@ -480,7 +515,7 @@ class WeeklyThreadTest(unittest.TestCase):
         self.thread = [
             {"id": "MSG-1", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 2, "deleted": True},
             {"id": "MSG-A1", "author": EXPECTED_MEMBER, "replyTo": "MSG-Q", "createdAt": 3, "text": "..."},
-            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 4, "text": "no PR"},
+            {"id": "MSG-2", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 4, "text": "no PR", "mentions": [EXPECTED_MEMBER]},
         ]
         bot, fake, _ = self.bot(dt.datetime(2026, 12, 3, 10, 0, tzinfo=UTC))
         bot.turn()
@@ -491,7 +526,7 @@ class WeeklyThreadTest(unittest.TestCase):
     def test_weekly_answers_and_mentions_share_one_budget(self) -> None:
         self.open_week()
         self.thread = [{"id": f"MSG-W{i}", "author": "M-8000342", "replyTo": "MSG-Q", "createdAt": 10 + i,
-                        "text": "no PR"} for i in range(4)]
+                        "text": "no PR", "mentions": [EXPECTED_MEMBER]} for i in range(4)]
         self.answers[(OPEN_MESSAGING, "listMentions")] = [
             {"channelId": "CH-0465", "id": f"MSG-M{i}", "author": "M-8000342", "replyTo": "",
              "createdAt": 100 + i} for i in range(3)]

@@ -27,8 +27,10 @@ QUESTION_PREFIX = "This week's release candidate is cut"
 CLOSING_PREFIX = "Requests for this week are closed"
 CLOSING_TEXT = (f"{CLOSING_PREFIX}. Thanks! DRE takes it from here for the builds "
                 "asked for in this thread.")
-NO_PR_TEXT = ("Thanks. I can't read requests yet: reply with the dfinity/ic PR you need "
-              "(a link or #1234), or ask DRE.")
+# The answer to a mention in the thread that names no PR.
+NO_PR_TEXT = ("I can't act on that yet. In this thread I check whether a dfinity/ic PR is already "
+              "in this release candidate: reply with the PR (a link or #1234). DRE handles "
+              "everything else for now.")
 NEXT_STEP_TEXT = "I can't confirm feature builds yet: DRE does that for now."
 MAX_PRS_PER_REPLY = 3
 # Requests close on Friday afternoon: 14:00 UTC unless RELEASE_BOT_CLOSE_HOUR_UTC says otherwise.

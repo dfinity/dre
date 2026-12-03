@@ -14,6 +14,8 @@ The plan this is part of is in `docs/zero-touch-release/agent-brief.md` (Compone
 
 Each turn checks in with Open Agents and skips the turn if the bot is paused. It reads its Open Messaging mentions and answers each one in `#eng-release` in its thread, with a fixed acknowledgement (no AI yet). It then writes a note to the run journal, sends a heartbeat and schedules its next turn.
 
+Turns follow the agent's schedule in Open Agents (`every 60m`). In between, every minute (`RELEASE_BOT_POLL_S`), the runner looks for news with read-only queries: a person's mention in `#eng-release` not answered yet, a reply in the open weekly thread that names a PR or mentions the bot, or a weekly thread due to close. News gets a turn right away, without a heartbeat, and such early turns are at least 75 seconds apart: Open Agents allows 120 journal writes an hour, and a turn writes two or three.
+
 Guardrails:
 
 - **One channel.** Only mentions in `#eng-release` (`CH-0465`) are processed. Mentions in its DMs or in any other channel are ignored.
@@ -29,7 +31,7 @@ It contains no code that calls the AI, votes, merges or proposes. Every canister
 With `RELEASE_BOT_THREAD=1`, the bot also runs the week's feature-build thread in `#eng-release` (`weekly.py`):
 
 1. **Thursday, once that day's release candidate exists** (an `rc--<date>_*` branch in `dfinity/ic`), it posts the question: does anyone need a feature build? It asks once a week; if its state is lost, it finds its own question in the channel instead of asking again.
-2. **Until Friday afternoon** (14:00 UTC, `RELEASE_BOT_CLOSE_HOUR_UTC`), it answers each person's reply in that thread. For every `dfinity/ic` PR the reply names (a link or `#1234`, up to 3), it says whether the PR is already in this week's release candidate, merged after the cut, still open, or closed. A reply with no PR gets a short how-to. Confirming a build stays with DRE for now.
+2. **Until Friday afternoon** (14:00 UTC, `RELEASE_BOT_CLOSE_HOUR_UTC`), it answers each person's reply in that thread. For every `dfinity/ic` PR the reply names (a link or `#1234`, up to 3), it says whether the PR is already in this week's release candidate, merged after the cut, still open, or closed. A reply that mentions the bot but names no PR gets a short how-to. Other replies (people talking to each other) are read, not answered. Confirming a build stays with DRE for now.
 3. **Friday afternoon**, it closes the thread with one message and stops answering.
 
 It finds the release candidate with `git ls-remote`, which doesn't count against GitHub's API limit, and checks PRs through GitHub's public API, unauthenticated (60 requests an hour, shared with whatever else runs on the cluster) unless `GITHUB_TOKEN` is set. When a PR can't be checked, the answer says so. Only PR numbers are taken from replies: their text is never echoed or journaled. Answers are counted in the state as they go out, and a crash between posting and saving is caught by counting the bot's answers in the thread.
@@ -59,6 +61,7 @@ Environment variables:
 | `RELEASE_BOT_REPLY` | `1` | `0` turns thread replies off: the runner then only reads and reports |
 | `RELEASE_BOT_THREAD` | `0` | `1` runs the weekly feature-build thread |
 | `RELEASE_BOT_CLOSE_HOUR_UTC` | `14` | the hour (UTC) on Friday when requests close |
+| `RELEASE_BOT_POLL_S` | `60` | seconds between looks for news between turns (at least 15) |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |
 
 ## Container
