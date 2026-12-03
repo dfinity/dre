@@ -90,16 +90,19 @@ class HelpersTest(unittest.TestCase):
 class DfxTest(unittest.TestCase):
     def test_refuses_methods_outside_the_allowed_list(self) -> None:
         for canister, method in [(OPEN_MESSAGING, "deleteMessage"), (OPEN_TEAM, "proposeAgentGrant"),
-                                 (OPEN_AGENTS, "agentThink")]:
+                                 (OPEN_AGENTS, "agentThinkChat")]:
             with mock.patch("subprocess.run") as run:
                 with self.assertRaises(CallError):
                     Dfx("release-bot").call(canister, method)
                 run.assert_not_called()
 
-    def test_allowed_list_has_no_ai_governance_or_chat_edits(self) -> None:
+    def test_allowed_list_has_no_governance_tools_or_chat_edits(self) -> None:
         methods = {m for _, m in ALLOWED_METHODS}
-        for forbidden in ("agentThink", "proposeAgentGrant", "approveAction", "deleteMessage",
-                          "editMessage", "joinChannel"):
+        # Plain agentThink (text in, text out) for DRE's instructions; no tool-calling
+        # AI, no proposals or approvals, no edits to anyone's messages.
+        self.assertIn("agentThink", methods)
+        for forbidden in ("agentThinkChat", "proposeAction", "proposeAgentGrant", "approveAction",
+                          "deleteMessage", "editMessage", "joinChannel"):
             self.assertNotIn(forbidden, methods)
 
     def test_secret_is_redacted_from_errors(self) -> None:

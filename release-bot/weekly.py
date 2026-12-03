@@ -112,7 +112,9 @@ def plain(text: str, limit: int = 80) -> str:
 
 
 class GitHubError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # the HTTP status, when GitHub answered
 
 
 def git_ls_remote(url: str, pattern: str) -> str:
@@ -124,7 +126,7 @@ def git_ls_remote(url: str, pattern: str) -> str:
 
 
 class GitHub:
-    """Read-only calls to the GitHub REST API for dfinity/ic."""
+    """Calls to the GitHub REST API. Reads work without a token; writes need one."""
 
     def __init__(self, token: str | None = None,
                  opener: Callable[..., Any] = urllib.request.urlopen,
@@ -134,22 +136,46 @@ class GitHub:
         self.ls_remote = ls_remote or git_ls_remote
 
     def get(self, path: str) -> Any:
-        req = urllib.request.Request(GITHUB_API + path, headers={
+        """GET; None when GitHub answers 404."""
+        try:
+            return self.send("GET", path)
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def send(self, method: str, path: str, body: Any = None) -> Any:
+        """One API call; raises GitHubError, with the HTTP status when there is one."""
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(GITHUB_API + path, data=data, method=method, headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "dfinity-dre-release-bot",
+            **({"Content-Type": "application/json"} if data is not None else {}),
             **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
         })
         try:
             with self.opener(req, timeout=30) as resp:
-                return json.load(resp)
+                raw = resp.read()
+                return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
             exc.close()
-            if exc.code == 404:
-                return None
-            raise GitHubError(f"GitHub {path}: HTTP {exc.code}") from exc
+            raise GitHubError(f"GitHub {method} {path.split('?')[0]}: HTTP {exc.code}", exc.code) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             # Includes a truncated body (http.client.IncompleteRead) and timeouts.
-            raise GitHubError(f"GitHub {path}: {type(exc).__name__}") from exc
+            raise GitHubError(f"GitHub {method} {path.split('?')[0]}: {type(exc).__name__}") from exc
+
+    def rc_tip(self, rc: str) -> str | None:
+        """The commit at the tip of release candidate branch `rc`, or None if there's no such branch."""
+        try:
+            out = self.ls_remote(IC_GIT_URL, rc)
+            for line in out.splitlines():
+                sha, _, name = line.partition("\t")
+                if name == f"refs/heads/{rc}":
+                    return sha
+            return None
+        except (OSError, subprocess.SubprocessError):
+            found = self.get(f"{IC_REPO}/git/ref/heads/{rc}")
+            return str(found["object"]["sha"]) if found else None
 
     def rc_branch(self, day: dt.date) -> str | None:
         """The release candidate cut on `day` (the earliest, if several), or None yet.

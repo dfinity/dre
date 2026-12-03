@@ -10,17 +10,21 @@ Commands:
           to Open Agents. Run it yourself: it asks for the invite code.
   status  who the bot is, its Open Agents spec, its Open Messaging access.
   run     the loop. It reads the bot's mentions in #eng-release and answers
-          each one in its thread with a fixed acknowledgement. It has no code
-          that thinks with AI, votes, merges or proposes anything.
+          each one in its thread, runs the weekly feature-build thread
+          (weekly.py) and this week's base release step (release.py). It
+          never votes or submits proposals.
 
-Chat messages are untrusted data: the loop never acts on their text and
-never copies it into the journal, only message ids and counts.
+Chat messages are untrusted data: the loop never copies their text into the
+journal, only message ids and counts. The one exception to "never acts on
+their text" is a mention from a DRE operator (RELEASE_BOT_OPERATORS): the AI
+maps it to one of a few actions, and the code checks and does it (think.py).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import getpass
 import json
 import math
@@ -34,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
 
+import release
+import think
 import weekly
 
 OPEN_TEAM = "2hsws-5aaaa-aaaaz-qabhq-cai"
@@ -64,6 +70,17 @@ REPLY_TEXT = (
     "Thanks for the mention. I'm the Release Agent, the bot that will run the weekly "
     "IC OS release thread here. I can't act on requests yet, so please ask DRE for now."
 )
+# This week's base release (release.py): off unless RELEASE_BOT_BASE=1. Once
+# Release Testing passes on the release candidate, the bot adds it to
+# release-index.yaml (with GITHUB_TOKEN) or says it's ready (without).
+BASE = os.environ.get("RELEASE_BOT_BASE", "0") == "1"
+# Release Testing is checked at most this often, to stay inside GitHub's rate limit.
+BASE_CHECK_S = 600
+# The Open Team member ids of the DRE operators whose mentions the bot treats as
+# instructions (think.py). Everyone else gets the usual answers.
+OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
+THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
+                     "Please try again later, or ask DRE.")
 STATE_FILE = Path(
     os.environ.get("RELEASE_BOT_STATE", Path.home() / ".config/release-bot/state.json")
 )
@@ -86,6 +103,8 @@ ALLOWED_METHODS = {
     (OPEN_MESSAGING, "listMessages"),
     # Only ever called by Bot.post: a message in RELEASE_CHANNEL, pinging no one.
     (OPEN_MESSAGING, "postMessage"),
+    # One metered AI call per DRE instruction, and per standing-instruction check (think.py).
+    (OPEN_AGENTS, "agentThink"),
 }
 
 DEFAULT_INTERVAL_S = 3600
@@ -358,7 +377,7 @@ class Bot:
             self.state["handledAtCursor"] = []
         self.state["handledAtCursor"] = [*self.state["handledAtCursor"], mention.get("id", "?")]
 
-    def reply(self, mention: dict[str, Any]) -> bool:
+    def reply(self, mention: dict[str, Any], text: Callable[[], str] | None = None) -> bool:
         """Answer one mention in its thread. Posts only to RELEASE_CHANNEL, pings no one.
 
         Write-ahead: before posting, the state records which mention is being
@@ -385,7 +404,7 @@ class Bot:
         self.state["inflight"] = {"id": mention.get("id"), "botMessages": bot_messages}
         self.save_state()
         self.replies_left -= 1  # counted before posting: attempts, not successes
-        self.post(REPLY_TEXT, reply_to=root)
+        self.post(text() if text else REPLY_TEXT, reply_to=root)
         return True
 
     def post(self, text: str, reply_to: str = "") -> str:
@@ -535,7 +554,10 @@ class Bot:
             if self.replies_left <= 0:
                 break  # the turn's reply budget is spent: the rest wait
             # The reply's text is untrusted: only PR numbers are read from it.
-            text = weekly.answer_text(str(m.get("text", "")), w["rc"], self.github)
+            if m.get("author") in OPERATORS and mentions_me(m):
+                text = self.instruction(m, w)  # may change w: it is saved with the answer
+            else:
+                text = weekly.answer_text(str(m.get("text", "")), w["rc"], self.github)
             if self.now() >= closes:
                 break  # GitHub can be slow: never answer after the cutoff
             self.replies_left -= 1  # counted before posting: attempts, not successes
@@ -598,12 +620,201 @@ class Bot:
             return False
         if self.now() >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
             return True  # time to close it
+        if BASE and self.base_due(w):
+            return True  # time to look at Release Testing again
         thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
         done = set(w.get("answered", [])) | weekly.answered_ids(
             str(m.get("text", "")) for m in thread if m.get("author") == EXPECTED_MEMBER)
         return any(m.get("replyTo") == w["root"] and not m.get("deleted")
                    and is_person(m.get("author", "")) and m.get("id") not in done and wants_answer(m)
                    for m in thread)
+
+    # ---- the base release (release.py) and DRE's instructions (think.py) ----
+    def think(self, prompt: str) -> str:
+        """One metered AI call through Open Agents. Returns the AI's text."""
+        res = self.call(OPEN_AGENTS, "agentThink", f"({candid_text(prompt)})")
+        if not res.get("ok"):
+            raise CallError(f"agentThink refused: {res.get('message', '')}", safe="agentThink refused")
+        return think.text_of(str(res.get("body", "")))
+
+    def base_window_open(self, w: dict[str, Any]) -> bool:
+        """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
+        if not (w.get("week") and w.get("rc") and w.get("root")):
+            return False
+        week = dt.date.fromisoformat(w["week"])
+        sunday = week + dt.timedelta(days=3)
+        return self.now() < dt.datetime(sunday.year, sunday.month, sunday.day, 18, tzinfo=dt.timezone.utc)
+
+    def base_due(self, w: dict[str, Any]) -> bool:
+        """Is it time to look at Release Testing for this week's base again?"""
+        if not self.base_window_open(w):
+            return False
+        b = w.get("base") or {}
+        if b.get("pr") or b.get("listed") or b.get("held"):
+            return False
+        checked = b.get("checkedAt")
+        return not checked or (self.now() - dt.datetime.fromisoformat(checked)).total_seconds() >= BASE_CHECK_S
+
+    def base_turn(self, w: dict[str, Any]) -> str:
+        """Add this week's base to release-index.yaml once Release Testing is green.
+
+        Works on `w`, the weekly state, in place, and saves it. Looks at GitHub
+        at most every BASE_CHECK_S, and acts only on a fresh look. Each thing
+        it says in the thread (red, ready, held by an instruction, done) it
+        says once per run or commit.
+        """
+        if not self.base_due(w):
+            return ""
+        rc = w["rc"]
+        b: dict[str, Any] = dict(w.get("base") or {})
+
+        def save() -> None:
+            w["base"] = b
+            self.state["weekly"] = w
+            self.save_state()
+
+        t = release.release_testing(self.github, rc)
+        if t.state == "green" and t.sha != self.github.rc_tip(rc):
+            t = release.Testing("running", t.sha, t.run, t.url)  # the tip moved on: wait for its run
+        b["checkedAt"] = self.now().isoformat()
+        b["testing"] = {"state": t.state, "sha": t.sha, "run": t.run, "url": t.url}
+        if t.state == "red":
+            if b.get("saidRed") != t.run:
+                self.post(release.red_text(rc, t), reply_to=w["root"])
+                b["saidRed"] = t.run
+            save()
+            return f"{rc} waiting, Release Testing red ({t.run})"
+        if t.state != "green":
+            save()
+            return f"{rc} waiting, Release Testing {t.state}"
+        if release.index_lists(self.github, rc):
+            b["listed"] = True
+            save()
+            return f"{rc} is already in release-index.yaml"
+        allowed, why = self.rules_allow(f"add base for {rc} ({t.sha[:8]}) to release-index.yaml", w, b)
+        if not allowed:
+            if b.get("saidBlocked") != t.sha:
+                self.post(f"Release Testing passed on {rc}, but I'm holding base: {why} "
+                          "(a standing instruction from DRE).", reply_to=w["root"])
+                b["saidBlocked"] = t.sha
+            save()
+            return f"{rc} held by a standing instruction"
+        if not self.github.token:
+            if b.get("saidReady") != t.sha:
+                self.post(release.ready_text(rc, t.sha), reply_to=w["root"])
+                b["saidReady"] = t.sha
+            save()
+            return f"{rc} ready, no GitHub token to open the PR"
+        url = release.open_base_pr(self.github, rc, t.sha, t.url)
+        if not url:
+            b["listed"] = True
+            save()
+            return f"{rc} is already in release-index.yaml"
+        b["pr"] = url
+        save()  # before announcing: the PR is what must not be opened twice
+        self.post(release.registered_text(rc, t.sha, url), reply_to=w["root"])
+        return f"opened {url}"
+
+    def rules_allow(self, step: str, w: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
+        """Do DRE's standing instructions allow `step` now? Asks the AI at most hourly per question."""
+        rules = list(self.state.get("rules") or [])
+        if not rules:
+            return True, ""
+        key = f"{step}|{'|'.join(rules)}"
+        last = b.get("ruleCheck") or {}
+        if last.get("key") == key and (self.now() - dt.datetime.fromisoformat(last["at"])).total_seconds() < 3600:
+            return bool(last.get("allow")), str(last.get("why", ""))
+        allow, why = think.parse_decision(self.think(think.decision_prompt(step, self.facts(w), rules)))
+        b["ruleCheck"] = {"key": key, "at": self.now().isoformat(), "allow": allow, "why": why}
+        return allow, why
+
+    def facts(self, w: dict[str, Any]) -> str:
+        """What the bot knows about this week's release, from its own checks. For the AI and for status."""
+        if not w.get("week"):
+            return "There's no weekly release thread yet."
+        b = w.get("base") or {}
+        t = b.get("testing") or {}
+        lines = [f"Week of Thursday {w['week']}. Release candidate: {w.get('rc') or 'not cut yet'}."]
+        if t:
+            lines.append(f"Release Testing: {t['state']} on {str(t['sha'])[:8]} ({t['url']}), "
+                         f"checked {b.get('checkedAt', '')[:16]} UTC.")
+        else:
+            lines.append("Release Testing: not checked yet.")
+        if b.get("pr"):
+            lines.append(f"Base: PR opened, {b['pr']}.")
+        elif b.get("listed"):
+            lines.append("Base: already in release-index.yaml.")
+        elif b.get("held"):
+            lines.append("Base: held by DRE until they say to resume.")
+        else:
+            lines.append("Base: added to release-index.yaml automatically once Release Testing is green.")
+        lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
+                     f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
+        lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
+                     f"GitHub token to open PRs: {'yes' if self.github.token else 'no'}.")
+        return "\n".join(lines)
+
+    def instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
+        """Act on a DRE operator's message. Returns the answer. Changes `w` and the rules in place.
+
+        The AI picks the action; this code checks and does it. A failed AI call
+        gets an answer saying so rather than a retry, so a spent budget can't loop.
+        """
+        rules = list(self.state.get("rules") or [])
+        try:
+            choice = think.parse_instruction(self.think(
+                think.instruction_prompt(str(m.get("text", "")), self.facts(w), rules)))
+        except CallError as exc:
+            self.log(f"Instruction not understood: {str(exc)[:300]}")
+            return THINK_FAILED_TEXT
+        action = choice["action"]
+        rc = w.get("rc") or ""
+        b: dict[str, Any] = dict(w.get("base") or {})
+        if action in ("hold_base", "resume_base", "register_base") and not rc:
+            return "There's no release candidate for this week yet, so there's no base to act on."
+        if action == "status":
+            if BASE and rc:
+                b.pop("checkedAt", None)  # look at Release Testing now
+                w["base"] = b
+                self.base_turn(w)
+            return self.facts(w).replace("\n", " ")
+        if action == "hold_base":
+            b["held"] = True
+            w["base"] = b
+            return f"Holding base for {rc}: I won't add it to release-index.yaml until DRE tells me to resume."
+        if action in ("resume_base", "register_base"):
+            b.pop("held", None)
+            b.pop("checkedAt", None)  # look again this turn
+            w["base"] = b
+            if not BASE:
+                return "Adding base automatically is switched off (RELEASE_BOT_BASE), so DRE adds it for now."
+            if b.get("pr"):
+                return f"Base for {rc} is already on its way: {b['pr']}."
+            return (f"OK: I'll add base for {rc} to release-index.yaml as soon as Release Testing passes "
+                    "on the branch's tip, and say so here. I check every few minutes.")
+        if action == "add_rule":
+            if len(rules) >= think.MAX_RULES:
+                return f"I already keep {think.MAX_RULES} standing instructions; ask me to remove one first."
+            rules.append(choice["rule"])
+            self.state["rules"] = rules
+            b.pop("ruleCheck", None)
+            w["base"] = b
+            return f"Noted as standing instruction {len(rules)}: {choice['rule']} I check it before every automatic step."
+        if action == "remove_rule":
+            n = choice["rule_number"]
+            if not 1 <= n <= len(rules):
+                return f"There's no standing instruction {n}. I keep {len(rules)}."
+            gone = rules.pop(n - 1)
+            self.state["rules"] = rules
+            b.pop("ruleCheck", None)
+            w["base"] = b
+            return f"Removed standing instruction {n}: {gone}"
+        if action == "check_prs":
+            if not rc:
+                return "There's no release candidate for this week yet, so I can't check PRs against it."
+            return weekly.answer_text(str(m.get("text", "")), rc, self.github)
+        return choice.get("reply") or ("I'm not sure what you'd like me to do. I can report status, add or "
+                                       "hold base, check PRs, or keep a standing instruction.")
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
@@ -651,7 +862,12 @@ class Bot:
                 if self.replies_left <= 0:
                     left = len(fresh) - i  # the cursor stops here: next turn takes them
                     break
-                if self.reply(r):
+                # A DRE operator's mention is an instruction; it is worked out only
+                # if reply() decides to answer, so a repeat costs no AI call.
+                instruct: Callable[[], str] | None = None
+                if r.get("author") in OPERATORS:
+                    instruct = functools.partial(self.instruction, r, self.state.setdefault("weekly", {}))
+                if self.reply(r, instruct):
                     handled.append(r.get("id", "?"))
                 else:
                     already += 1
@@ -678,6 +894,15 @@ class Bot:
         note += "." if REPLY else ". Replies are off; nothing was posted."
         if weekly_note:
             note += f" Weekly thread: {weekly_note}."
+        if weekly_on and BASE and not hold_thread_mentions:
+            try:
+                base_note = self.base_turn(self.state.setdefault("weekly", {}))
+            except Exception as exc:  # GitHub or the AI failed: try again next turn
+                self.state = dict(self.committed)
+                self.log(f"Base step failed: {str(exc)[:300]}")
+                base_note = f"skipped this turn ({journal_reason(exc)})"
+            if base_note:
+                note += f" Base release: {base_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
         # that the cursor now moves past: say so in the journal.
