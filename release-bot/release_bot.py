@@ -20,6 +20,7 @@ never copies it into the journal, only message ids and counts.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import getpass
 import json
 import os
@@ -31,6 +32,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
+
+import weekly
 
 OPEN_TEAM = "2hsws-5aaaa-aaaaz-qabhq-cai"
 OPEN_AGENTS = "4cznn-4aaaa-aaaaz-qabrq-cai"
@@ -47,7 +50,15 @@ RELEASE_CHANNEL = os.environ.get("RELEASE_BOT_CHANNEL", "CH-0465")
 # Thread replies: on unless RELEASE_BOT_REPLY=0. Pausing the agent in Open
 # Agents stops them too. The reply is fixed text until AI use is approved.
 REPLY = os.environ.get("RELEASE_BOT_REPLY", "1") != "0"
-MAX_REPLIES_PER_TURN = 5
+MAX_REPLIES_PER_TURN = 5  # thread replies per turn, weekly answers and mentions together
+# How far back to look for this week's question after losing the state:
+# 40 pages of 50 messages.
+QUESTION_SEARCH_PAGES = 40
+# Earlier weekly threads whose mentions stay quiet: about two months' worth.
+PAST_WEEKLY_ROOTS = 8
+# The weekly feature-build thread (weekly.py): off unless RELEASE_BOT_THREAD=1,
+# until the feature teams agree to its Thursday-to-Friday-afternoon window.
+THREAD = os.environ.get("RELEASE_BOT_THREAD", "0") == "1"
 REPLY_TEXT = (
     "Thanks for the mention. I'm the Release Agent, the bot that will run the weekly "
     "IC OS release thread here. I can't act on requests yet, so please ask DRE for now."
@@ -69,8 +80,10 @@ ALLOWED_METHODS = {
     (OPEN_AGENTS, "agentEndTurn"),
     (OPEN_MESSAGING, "myAccess"),
     (OPEN_MESSAGING, "listMentions"),
-    # Only ever called by Bot.reply: check the thread, then reply in RELEASE_CHANNEL.
+    # Read a thread before answering in it, and find the weekly question.
     (OPEN_MESSAGING, "listThread"),
+    (OPEN_MESSAGING, "listMessages"),
+    # Only ever called by Bot.post: a message in RELEASE_CHANNEL, pinging no one.
     (OPEN_MESSAGING, "postMessage"),
 }
 
@@ -193,6 +206,10 @@ class Bot:
     state: dict[str, Any] = field(default_factory=dict)
     # The state as last written to disk: what a failed turn rolls back to.
     committed: dict[str, Any] = field(default_factory=dict)
+    # Thread replies this turn may still send, shared by the weekly thread and mentions.
+    replies_left: int = MAX_REPLIES_PER_TURN
+    github: weekly.GitHub = field(default_factory=weekly.GitHub)
+    now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -341,12 +358,169 @@ class Bot:
             return False
         self.state["inflight"] = {"id": mention.get("id"), "botMessages": bot_messages}
         self.save_state()
-        args = (f"({candid_text(RELEASE_CHANNEL)}, {candid_text(REPLY_TEXT)}, "
-                f"{candid_text(root)}, vec {{}}, \"\")")
+        self.replies_left -= 1  # counted before posting: attempts, not successes
+        self.post(REPLY_TEXT, reply_to=root)
+        return True
+
+    def post(self, text: str, reply_to: str = "") -> str:
+        """Post in RELEASE_CHANNEL, mentioning no one. Returns the new message's id."""
+        args = (f"({candid_text(RELEASE_CHANNEL)}, {candid_text(text)}, "
+                f"{candid_text(reply_to)}, vec {{}}, \"\")")
         res = self.call(OPEN_MESSAGING, "postMessage", args)
         if not res.get("ok"):
             raise CallError(f"postMessage refused: {res.get('message', '')}")
-        return True
+        return str(res.get("id", ""))
+
+    # ---- the weekly feature-build thread -----------------------------------
+    def find_question(self, week: dt.date) -> dict[str, Any] | None:
+        """The bot's question for `week` if it is already in the channel (lost state).
+
+        Pages back until it reaches messages older than the week's window, so a
+        busy channel can't hide the question and cause a second one. If it runs
+        out of pages first, it raises rather than risk asking twice.
+        """
+        start = dt.datetime(week.year, week.month, week.day, tzinfo=dt.timezone.utc)
+        lo, hi = int(start.timestamp()) * 10**9, int(weekly.closes_at(week).timestamp()) * 10**9
+        before = ""
+        for _ in range(QUESTION_SEARCH_PAGES):
+            rows = self.call(OPEN_MESSAGING, "listMessages",
+                             f"({candid_text(RELEASE_CHANNEL)}, {candid_text(before)}, 50 : nat)", query=True)
+            if not rows:
+                return None
+            for m in rows:
+                if (m.get("author") == EXPECTED_MEMBER and not m.get("replyTo")
+                        and str(m.get("text", "")).startswith(weekly.QUESTION_PREFIX)
+                        and lo <= to_int(m.get("createdAt", 0)) < hi):
+                    return cast(dict[str, Any], m)
+            oldest = min(rows, key=lambda m: to_int(m.get("createdAt", 0)))
+            if to_int(oldest.get("createdAt", 0)) < lo:
+                return None
+            before = str(oldest["id"])
+        raise CallError("could not page back far enough to find this week's question",
+                        safe="weekly question search ran out of pages")
+
+    def remember_root(self, w: dict[str, Any]) -> None:
+        """Keep an earlier week's root, so mentions in its closed thread stay quiet."""
+        if w.get("root"):
+            roots = [r for r in self.state.get("weeklyRoots", []) if r != w["root"]]
+            self.state["weeklyRoots"] = (roots + [w["root"]])[-PAST_WEEKLY_ROOTS:]
+
+    def close_if_due(self, w: dict[str, Any], now: dt.datetime) -> str:
+        """Close `w`'s thread once its window has passed. Idempotent."""
+        if not w.get("root") or w.get("closed") or now < weekly.closes_at(dt.date.fromisoformat(w["week"])):
+            return ""
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
+        # Posted just before a crash? Then it's already closed.
+        if not any(m.get("author") == EXPECTED_MEMBER
+                   and str(m.get("text", "")).startswith(weekly.CLOSING_PREFIX) for m in thread):
+            # Counted before posting, like every thread reply: a post that times
+            # out but was delivered still uses the budget.
+            self.replies_left -= 1
+            self.post(weekly.CLOSING_TEXT, reply_to=w["root"])
+        w["closed"] = True
+        self.state["weekly"] = dict(w)
+        self.save_state()
+        return f"closed the {w['week']} thread"
+
+    def weekly_turn(self) -> str:
+        """Ask, answer and close the weekly thread. Returns a journal fragment."""
+        now = self.now()
+        w: dict[str, Any] = dict(self.state.get("weekly") or {})
+        parts: list[str] = []
+        closed = self.close_if_due(w, now)  # an earlier week's thread, or this one's
+        if closed:
+            parts.append(closed)
+        week = weekly.week_of(now)
+        if week is not None and w.get("week") != week.isoformat():
+            # Ownership first: finding its own question needs no GitHub, so a
+            # GitHub outage can't leave this week's thread unclaimed.
+            found = self.find_question(week)
+            if found is not None:
+                self.remember_root(w)
+                w = {"week": week.isoformat(), "root": str(found["id"]),
+                     "rc": weekly.rc_in_question(str(found.get("text", ""))) or "",
+                     "answered": [], "closed": False}
+                self.state["weekly"] = w
+                self.save_state()
+                parts.append(f"found the {week} thread")
+            else:
+                rc = self.github.rc_branch(week)
+                if rc is None:
+                    return "; ".join(parts + [f"no release candidate for {week} yet"])
+                if self.now() >= weekly.closes_at(week):
+                    # The lookups ran past the cutoff: don't ask with a passed deadline.
+                    return "; ".join(parts + [f"too late to ask for {week}"])
+                root = self.post(weekly.question_text(rc))
+                parts.append(f"asked for feature builds ({root})")
+                self.remember_root(w)
+                w = {"week": week.isoformat(), "root": root, "rc": rc, "answered": [], "closed": False}
+                self.state["weekly"] = w
+                self.save_state()
+        elif week is None:
+            # Outside the request window. After a lost state, adopt the last
+            # week's thread (never ask anew) so it gets closed and keeps its
+            # mentions; with no thread found, remember that and stop looking.
+            recent = weekly.last_thursday(now.date())
+            if w.get("week") != recent.isoformat():
+                found = self.find_question(recent)
+                recent_root = str(found["id"]) if found is not None else ""
+                self.remember_root(w)
+                w = {"week": recent.isoformat(), "root": recent_root, "rc": "", "answered": [],
+                     "closed": not recent_root}
+                self.state["weekly"] = w
+                self.save_state()
+                if recent_root:
+                    parts.append(f"found the {recent} thread")
+                    closed = self.close_if_due(w, now)
+                    if closed:
+                        parts.append(closed)
+        if week is not None and w.get("root") and not w.get("closed"):
+            if not w.get("rc"):
+                rc = self.github.rc_branch(week)
+                if rc is None:
+                    return "; ".join(parts + [f"release candidate for {week} not known yet"])
+                w["rc"] = rc
+                self.state["weekly"] = dict(w)
+                self.save_state()
+            answered = self.answer_thread(w)
+            parts.append(f"answered {answered} reply(ies) in the {w['week']} thread")
+        return "; ".join(parts)
+
+    def answer_thread(self, w: dict[str, Any]) -> int:
+        """Answer the new replies in the weekly thread, oldest first. Returns how many.
+
+        Each answer names the reply it answers (weekly.answer_ref), so the thread
+        itself records which replies are answered: after a crash, a lost state or
+        a deleted reply, the bot reads that instead of answering twice.
+        """
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
+        replies = sorted((m for m in thread if m.get("replyTo") == w["root"] and not m.get("deleted")),
+                         key=lambda m: (to_int(m.get("createdAt", 0)), str(m.get("id", ""))))
+        people = [m for m in replies if is_person(m.get("author", ""))]
+        answered_in_thread = weekly.answered_ids(
+            str(m.get("text", "")) for m in thread if m.get("author") == EXPECTED_MEMBER)
+        done = list(dict.fromkeys([*w.get("answered", []), *sorted(answered_in_thread)]))
+        closes = weekly.closes_at(dt.date.fromisoformat(w["week"]))
+        count = 0
+        for m in (m for m in people if m.get("id") not in done):
+            if self.replies_left <= 0:
+                break  # the turn's reply budget is spent: the rest wait
+            # The reply's text is untrusted: only PR numbers are read from it.
+            text = weekly.answer_text(str(m.get("text", "")), w["rc"], self.github)
+            if self.now() >= closes:
+                break  # GitHub can be slow: never answer after the cutoff
+            self.replies_left -= 1  # counted before posting: attempts, not successes
+            self.post(f"{text} {weekly.answer_ref(str(m['id']))}", reply_to=w["root"])
+            done.append(str(m["id"]))
+            w["answered"] = list(done)
+            self.state["weekly"] = dict(w)
+            self.save_state()
+            count += 1
+        if w.get("answered") != done:
+            w["answered"] = list(done)
+            self.state["weekly"] = dict(w)
+            self.save_state()
+        return count
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
@@ -356,6 +530,27 @@ class Bot:
         acc = self.messaging_access()
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
+        self.replies_left = MAX_REPLIES_PER_TURN
+        weekly_on = THREAD and REPLY
+        weekly_note = ""
+        # If the weekly step fails, which thread it owns may be unknown: hold
+        # back mentions that are thread replies (they may be in it) rather than
+        # answer them generically. Top-level mentions still get their reply.
+        hold_thread_mentions = False
+        if weekly_on:
+            try:
+                weekly_note = self.weekly_turn()
+            except Exception as exc:  # GitHub or a canister call failed: mentions still go on
+                self.state = dict(self.committed)
+                self.log(f"Weekly thread failed: {str(exc)[:300]}")
+                weekly_note = f"skipped this turn ({journal_reason(exc)})"
+                hold_thread_mentions = True
+        # Only while the weekly thread is on does it own its threads' mentions:
+        # this week's, and the closed ones of earlier weeks.
+        weekly_roots: set[str] = set()
+        if weekly_on:
+            weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
+                                        (self.state.get("weekly") or {}).get("root")] if r}
         since = to_int(self.state.get("mentionsSinceNs", 0))
         if "handledAtCursor" in self.state:
             # Re-query the cursor's own timestamp (listMentions returns only
@@ -379,14 +574,19 @@ class Bot:
         fresh = sorted((r for r in rows if due(r)),
                        key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
         handled: list[str] = []
-        ignored = skipped = left = already = 0
+        ignored = skipped = left = already = in_weekly = 0
         for i, r in enumerate(fresh):
             if r.get("channelId") != RELEASE_CHANNEL:
                 ignored += 1  # DMs and any other channel: never processed
+            elif weekly_roots & {r.get("id"), r.get("replyTo")}:
+                in_weekly += 1  # the weekly thread answers these itself
+            elif hold_thread_mentions and r.get("replyTo"):
+                left = len(fresh) - i  # may be in the weekly thread: wait for it to be known
+                break
             elif not is_person(r.get("author", "")):
                 skipped += 1  # never answer agents, integrations or itself: no loops
             elif REPLY:
-                if len(handled) >= MAX_REPLIES_PER_TURN:
+                if self.replies_left <= 0:
                     left = len(fresh) - i  # the cursor stops here: next turn takes them
                     break
                 if self.reply(r):
@@ -411,8 +611,11 @@ class Bot:
                  + (f"; {already} already answered in their thread" if already else "")
                  + (f"; {skipped} from agents or integrations skipped" if skipped else "")
                  + (f"; {ignored} elsewhere ignored" if ignored else "")
+                 + (f"; {in_weekly} in the weekly thread" if in_weekly else "")
                  + (f"; {left} left for the next turn" if left else ""))
         note += "." if REPLY else ". Replies are off; nothing was posted."
+        if weekly_note:
+            note += f" Weekly thread: {weekly_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
         # that the cursor now moves past: say so in the journal.
