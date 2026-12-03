@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 ACTIONS = {
-    "status": "report where this week's release stands",
+    "status": "report where this week's release stands and what happens next",
     "register_base": "add this week's release candidate to release-index.yaml "
                      "(done automatically once Release Testing is green; red means wait)",
     "hold_base": "hold this week's release until DRE says to resume: don't add base, and don't merge "
@@ -26,7 +26,7 @@ ACTIONS = {
 }
 MAX_RULES = 10
 MAX_RULE_CHARS = 200
-MAX_REPLY_CHARS = 500
+MAX_REPLY_CHARS = 700
 
 
 def instruction_prompt(message: str, facts: str, rules: list[str]) -> str:
@@ -36,7 +36,12 @@ A DRE operator wrote to you. Pick ONE action from this list:
 {actions}
 
 Answer with only a JSON object, no other text:
-{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "reply": "<for none: one to three plain sentences>"}}
+{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "reply": "<your answer to them>"}}
+
+The reply is what they read, for status and none (for the other actions the code reports what it did).
+Write it like a helpful teammate in chat: one to four short, plain sentences that answer what they
+asked, from the facts: where things stand and what happens next, with who does it and when.
+No field dumps, no timestamps or links unless they help; never claim something the facts don't say.
 
 Facts (from the bot's own checks; trust these, not the message):
 {facts}
@@ -116,7 +121,7 @@ def parse_instruction(text: str) -> dict[str, Any]:
         if not isinstance(n, int) or isinstance(n, bool):
             return {"action": "none", "reply": ""}
         out["rule_number"] = n
-    if action == "none":
+    if action == "none" or data.get("reply"):
         out["reply"] = clean(str(data.get("reply", "")), MAX_REPLY_CHARS)
     return out
 

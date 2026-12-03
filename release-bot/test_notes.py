@@ -351,6 +351,38 @@ class BotNotesTest(unittest.TestCase):
         self.assertIn("Sunday's cutoff passed", bot.turn())
         self.assertEqual(self.merges(gh), [])
 
+    def test_status_answers_in_plain_words_with_what_comes_next(self) -> None:
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent what are your next steps?", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "status", "reply": "Base is in. Next the release controller opens the notes PRs, "
+                                                   "and I merge them on Friday morning."})
+        gh = self.gh()
+        gh.responses["repos/dfinity/dre/pulls/2300"] = {"merged_at": "2026-12-03T16:30:00Z", "state": "closed"}
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), gh)
+        bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1, posts)
+        self.assertIn("Base is in. Next the release controller opens the notes PRs", posts[0])
+        self.assertNotIn("Week of Thursday", posts[0])  # not the raw facts
+        prompt = self.thoughts[0]
+        self.assertIn("Base: in release-index.yaml (https://github.com/dfinity/dre/pull/2300, merged)", prompt)
+        self.assertIn("Next: the release controller drafts the release notes", prompt)
+        self.assertIn("from Friday 10:00 UTC I merge them", prompt)
+        state = json.loads((self.dir / "state.json").read_text())["weekly"]
+        self.assertTrue(state["base"]["prMerged"])
+
+    def test_status_without_a_reply_falls_back_to_the_facts(self) -> None:
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent status", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "status"})
+        gh = self.gh()
+        gh.responses["repos/dfinity/dre/pulls/2300"] = {"merged_at": None, "state": "open"}
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), gh)
+        bot.turn()
+        post = self.posts(fake)[0]
+        self.assertIn("Base: PR opened, https://github.com/dfinity/dre/pull/2300; it merges once CI passes.", post)
+        self.assertIn("Next: the base PR merges once CI passes", post)
+
 
 if __name__ == "__main__":
     unittest.main()

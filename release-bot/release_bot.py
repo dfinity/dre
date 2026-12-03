@@ -125,7 +125,9 @@ DEFAULT_INTERVAL_S = 3600
 MIN_INTERVAL_S = 60
 # Between turns the bot looks for news (read-only queries, no journal rows)
 # every POLL_S seconds, and takes a turn early when someone is waiting for it.
-POLL_S = max(int(os.environ.get("RELEASE_BOT_POLL_S", "60")), 15)
+# Queries cost no cycles and take well under a second: Open Messaging's own
+# web app looks every 5 s too.
+POLL_S = max(int(os.environ.get("RELEASE_BOT_POLL_S", "5")), 5)
 # Early turns are at least this far apart, from any other turn.
 MIN_TURN_GAP_S = 75
 # Open Agents allows 120 journal writes an hour per agent. A turn takes two
@@ -961,8 +963,10 @@ class Bot:
                          f"checked {b.get('checkedAt', '')[:16]} UTC.")
         else:
             lines.append("Release Testing: not checked yet.")
-        if b.get("pr"):
-            lines.append(f"Base: PR opened, {b['pr']}.")
+        if b.get("pr") and b.get("prMerged"):
+            lines.append(f"Base: in release-index.yaml ({b['pr']}, merged).")
+        elif b.get("pr"):
+            lines.append(f"Base: PR opened, {b['pr']}; it merges once CI passes.")
         elif b.get("listed"):
             lines.append("Base: already in release-index.yaml.")
         elif b.get("held"):
@@ -978,7 +982,38 @@ class Bot:
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
                      f"GitHub token to open PRs: {'yes' if self.github.token else 'no'}.")
+        lines.append(f"Next: {self.next_steps(w)}")
         return "\n".join(lines)
+
+    def next_steps(self, w: dict[str, Any]) -> str:
+        """What happens next this week, and who does it. From the bot's state only (no calls)."""
+        b = w.get("base") or {}
+        t = b.get("testing") or {}
+        rc = w.get("rc") or ""
+        merged_notes = (w.get("notes") or {}).get("merged") or []
+        if NOTES and self.github.token:
+            proposals = (f"from Friday {NOTES_HOUR_UTC:02d}:00 UTC I merge them once their checks pass, "
+                         "which makes the release controller submit the proposals")
+        else:
+            proposals = "DRE merges them, which makes the release controller submit the proposals"
+        after = ("then trusted neurons vote on the proposals, and on Sunday at 18:00 UTC the rollout plan "
+                 "is computed from release-index.yaml")
+        if not rc:
+            return "wait for this week's release candidate to be cut, then for Release Testing on it."
+        if b.get("held") or b.get("stopped"):
+            return "nothing from me until DRE says to resume: the week's base and release notes are on hold."
+        if b.get("listed") or b.get("prMerged"):
+            if merged_notes:
+                return f"the release controller submits the proposals for the notes I merged; {after}."
+            return ("the release controller drafts the release notes and opens a PR for each "
+                    f"(GuestOS for every version, HostOS for base); {proposals}; {after}.")
+        if b.get("pr"):
+            return (f"the base PR merges once CI passes; then the release controller opens the release "
+                    f"notes PRs, and {proposals}; {after}.")
+        if t.get("state") == "green":
+            return f"add base for {rc} to release-index.yaml at my next check; then the release notes and proposals."
+        return (f"wait for Release Testing to pass on {rc}, then add base to release-index.yaml; "
+                "then the release notes and proposals.")
 
     def instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
         """Act on a DRE operator's message. Returns the answer. Changes `w` and the rules in place.
@@ -999,8 +1034,23 @@ class Bot:
         self.save_state()
         return text
 
+    def refresh_base_pr(self, w: dict[str, Any]) -> None:
+        """Note whether the base PR has merged, so facts and the AI see it. One read; failures are ignored."""
+        b = dict(w.get("base") or {})
+        if not b.get("pr") or b.get("prMerged") or not self.github.token:
+            return
+        try:
+            merged = release.pr_merged(self.github, b["pr"])
+        except weekly.GitHubError as exc:
+            self.log(f"Base PR not checked: {str(exc)[:200]}")
+            return
+        if merged:
+            b["prMerged"] = True
+            w["base"] = b
+
     def apply_instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
         rules = list(self.state.get("rules") or [])
+        self.refresh_base_pr(w)
         try:
             choice = think.parse_instruction(self.think(
                 think.instruction_prompt(str(m.get("text", "")), self.facts(w), rules)))
@@ -1016,9 +1066,9 @@ class Bot:
         if action in ("hold_base", "resume_base", "register_base") and not rc:
             return "There's no release candidate for this week yet, so there's no base to act on."
         if action == "status":
-            if BASE and self.base_window_open(w):
+            if BASE and self.base_window_open(w) and not (b.get("pr") or b.get("listed")):
                 self.look_at_testing(w)  # reads only: anything it leads to happens after every instruction
-            return self.facts(w).replace("\n", " ")
+            return choice.get("reply") or self.facts(w).replace("\n", " ")
         if action == "hold_base":
             b["held"] = True
             w["base"] = b
@@ -1291,7 +1341,6 @@ class Bot:
             early_writes = (len(early_turns) + 1) * EARLY_TURN_WRITES
             return scheduled_writes + early_writes <= JOURNAL_WRITES_PER_HOUR
 
-        woken = False  # a webhook arrived and no look has answered it yet
         while True:
             now = self.clock()
             scheduled = now >= next_turn
@@ -1299,7 +1348,6 @@ class Bot:
             if (not scheduled and failures == 0
                     and (last_turn is None or now - last_turn >= MIN_TURN_GAP_S)
                     and budget_allows_early(now)):
-                woken = False  # this look answers it
                 try:
                     early = self.has_news()
                 except Exception as exc:  # reads only: the scheduled turn still comes
@@ -1332,11 +1380,11 @@ class Bot:
                 if once:
                     return
             wait = min(POLL_S, next_turn - self.clock())
-            if woken and last_turn is not None:
-                # Woken while the last turn was too recent: look as soon as the gap allows.
+            if last_turn is not None and self.clock() - last_turn < MIN_TURN_GAP_S:
+                # Inside the gap after a turn: look again the moment it ends, not a
+                # whole poll later (and at once if a webhook woke the bot meanwhile).
                 wait = min(wait, MIN_TURN_GAP_S - (self.clock() - last_turn))
-            if self.pause(max(wait, 1)):
-                woken = True
+            self.pause(max(wait, 1))  # a webhook ends it early
 
 
 def main(argv: list[str] | None = None) -> int:
