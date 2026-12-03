@@ -862,7 +862,13 @@ class Bot:
         if b.get("held") or b.get("stopped"):
             save()
             return f"held by DRE for {rc}"
-        versions = notes.week_versions(release.read_index(self.github, "main")[0], rc)
+        index = release.read_index(self.github, "main")[0]
+        # The RC DRE registered may be a later cut of the same day than the one
+        # the question named, and the base step (which follows re-cuts) may be off.
+        cut = self.github.rc_branches(dt.date.fromisoformat(w["week"]))
+        candidates = sorted({c for c in cut if release.PLAIN_RC_RE.match(c)} | {rc})
+        rc = next((c for c in candidates if release.registered(index, c)), rc)
+        versions = notes.week_versions(index, rc)
         if not versions:
             save()
             return f"{rc} isn't in release-index.yaml on main yet"
@@ -880,11 +886,21 @@ class Bot:
                 say_once(f"refused:{pr.number}", pr.head_sha, notes.refused_text(pr, state))
                 waiting.append(f"{label} ({state})")
                 continue
-            if (n.get("ruleCheck") or {}).get("allow"):
-                n.pop("ruleCheck")  # a merge is final: never on an approval from an earlier look
+            # Each PR's decision is kept on its own: a "no" stands for the hour, but
+            # a merge is final, so it never rides on a "yes" from an earlier look.
+            checks: dict[str, Any] = dict(n.get("ruleChecks") or {})
+            check: dict[str, Any] = dict(checks.get(str(pr.number)) or {})
+            if (check.get("ruleCheck") or {}).get("allow"):
+                check.pop("ruleCheck")
             allowed, why = self.rules_allow(
                 f"merge the {pr.os_kind} release notes PR for {pr.version[:8]} ({pr.url}), "
-                "which makes the release controller submit its proposal", w, n)
+                "which makes the release controller submit its proposal", w, check)
+            checks[str(pr.number)] = check
+            n["ruleChecks"] = checks
+            if not self.notes_window_open(w):
+                # The look took long enough to cross Sunday's cutoff: no proposal after it.
+                waiting.append(f"{label} (Sunday's cutoff passed)")
+                break
             if not allowed:
                 say_once(f"held:{pr.number}", pr.head_sha,
                          f"The {pr.os_kind} release notes for {pr.version[:8]} ({pr.url}) are ready, but I'm "
@@ -933,11 +949,13 @@ class Bot:
 
     def facts(self, w: dict[str, Any]) -> str:
         """What the bot knows about this week's release, from its own checks. For the AI and for status."""
+        # The time, so standing instructions like "not after 11:00 UTC" can be judged.
+        now = f"Now: {self.now():%A %Y-%m-%d %H:%M} UTC."
         if not w.get("week"):
-            return "There's no weekly release thread yet."
+            return f"{now}\nThere's no weekly release thread yet."
         b = w.get("base") or {}
         t = b.get("testing") or {}
-        lines = [f"Week of Thursday {w['week']}. Release candidate: {w.get('rc') or 'not cut yet'}."]
+        lines = [now, f"Week of Thursday {w['week']}. Release candidate: {w.get('rc') or 'not cut yet'}."]
         if t:
             lines.append(f"Release Testing: {t['state']} on {str(t['sha'])[:8]} ({t['url']}), "
                          f"checked {b.get('checkedAt', '')[:16]} UTC.")

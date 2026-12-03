@@ -14,7 +14,7 @@ import notes
 import release
 import release_bot
 from release_bot import EXPECTED_MEMBER, OPEN_AGENTS, OPEN_MESSAGING, Bot
-from test_base import INDEX, OPERATOR, RC, TIP, WritingGitHub, ai, gh_for, run
+from test_base import INDEX, OPERATOR, RC, RECUT, RECUT_TIP, THU_REFS, TIP, WritingGitHub, ai, gh_for, run
 from test_release_bot import FakeCanisters, loop_answers
 from weekly import GitHubError
 
@@ -296,6 +296,55 @@ class BotNotesTest(unittest.TestCase):
         self.assertEqual(self.merges(gh), [])
         self.assertEqual(len(self.thoughts), 1)  # asked again, not taken from the cache
         self.assertIn("it's past 11:00 UTC", self.posts(fake)[0])
+
+    def test_the_registered_recut_is_found_without_the_base_step(self) -> None:
+        index = INDEX.replace("releases:\n", f"releases:\n  - rc_name: {RECUT}\n    versions:\n"
+                                              f"      - name: base\n        version: {RECUT_TIP}\n", 1)
+        gh = gh_for(run(), index=index, token="t")
+        gh.responses[PULLS_OPEN] = []
+        gh.responses[THU_REFS] = [{"ref": f"refs/heads/{RC}"}, {"ref": f"refs/heads/{RECUT}"}]
+        add_pr(gh, notes_pr(2301, RECUT_TIP, "GuestOS"))
+        with mock.patch.object(release_bot, "BASE", False):
+            bot, _ = self.bot(FRI_10, gh)  # the state still names the morning's RC
+            bot.turn()
+        self.assertEqual(self.merges(gh), ["repos/dfinity/dre/pulls/2301/merge"])
+
+    def test_each_prs_refusal_is_kept_for_the_hour(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"}},
+                         rules=["don't propose this week"])
+        self.ai = ai({"allow": False, "why": "not this week"})
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        add_pr(gh, notes_pr(2302, TIP, "HostOS"))
+        bot, _ = self.bot(FRI_10, gh)
+        bot.turn()
+        self.assertEqual(len(self.thoughts), 2)
+        self.assertIn("Now: Friday 2026-12-04 10:05 UTC.", self.thoughts[0])  # time-based rules can be judged
+        bot2, _ = self.bot(FRI_10 + dt.timedelta(minutes=11), gh)
+        bot2.turn()
+        self.assertEqual(len(self.thoughts), 2)  # both refusals still cached, no new AI calls
+        self.assertEqual(self.merges(gh), [])
+
+    def test_no_merge_once_sundays_cutoff_passed_during_the_look(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": True,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"}},
+                         rules=["only merge notes after the forum post is up"])
+        clock = [dt.datetime(2026, 12, 6, 17, 59, 50, tzinfo=UTC)]
+
+        def slow_think(_args: str) -> Any:
+            clock[0] = dt.datetime(2026, 12, 6, 18, 0, 5, tzinfo=UTC)  # the AI took 15 s
+            return ai({"allow": True, "why": "the post is up"})
+
+        self.answers[(OPEN_AGENTS, "agentThink")] = slow_think
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        fake = FakeCanisters(self.answers)
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", github=gh, now=lambda: clock[0])
+        bot.load_state()
+        self.assertIn("Sunday's cutoff passed", bot.turn())
+        self.assertEqual(self.merges(gh), [])
 
 
 if __name__ == "__main__":
