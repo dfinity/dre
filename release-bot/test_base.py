@@ -28,6 +28,7 @@ OPERATOR = "M-8000342"
 RUNS = f"repos/dfinity/ic/actions/workflows/release-testing.yml/runs?branch={RC}&per_page=1"
 TIP_REF = f"repos/dfinity/ic/git/ref/heads/{RC}"
 INDEX_MAIN = "repos/dfinity/dre/contents/release-index.yaml?ref=main"
+INDEX_AT_M1 = "repos/dfinity/dre/contents/release-index.yaml?ref=m1"  # main's commit, pinned first
 INDEX_BRANCH = f"repos/dfinity/dre/contents/release-index.yaml?ref=release-bot/base-{RC}"
 PULLS = f"repos/dfinity/dre/pulls?head=dfinity:release-bot/base-{RC}&state=all&per_page=1"
 INDEX = f"""# Documentation: https://dfinity.github.io/dre/release.html
@@ -75,7 +76,8 @@ def dre_writes() -> dict[tuple[str, str], Any]:
         ("PUT", "repos/dfinity/dre/contents/release-index.yaml"): {"commit": {"sha": "c1"}},
         ("POST", "repos/dfinity/dre/pulls"): {"html_url": "https://github.com/dfinity/dre/pull/2300",
                                              "node_id": "PR_1"},
-        ("POST", "graphql"): {"data": {}},
+        ("POST", "graphql"): {"data": {"enablePullRequestAutoMerge": {"clientMutationId": None},
+                                        "disablePullRequestAutoMerge": {"clientMutationId": None}}},
     }
 
 
@@ -85,6 +87,7 @@ def gh_for(testing: dict[str, Any], tip: str = TIP, index: str = INDEX, token: s
         RUNS: testing,
         TIP_REF: {"object": {"sha": tip}},
         INDEX_MAIN: contents(index),
+        INDEX_AT_M1: contents(index),
         INDEX_BRANCH: contents(index),
         PULLS: pulls or [],
         "repos/dfinity/dre/git/ref/heads/main": {"object": {"sha": "m1"}},
@@ -124,7 +127,7 @@ class ReleaseTest(unittest.TestCase):
     def test_open_base_pr(self) -> None:
         gh = gh_for(run(), token="t")
         pr = release.open_base_pr(gh, RC, TIP, "https://ci/run")
-        self.assertEqual(pr, release.BasePR("opened", "https://github.com/dfinity/dre/pull/2300"))
+        self.assertEqual(pr, release.BasePR("opened", "https://github.com/dfinity/dre/pull/2300", True))
         methods = [(m, p) for m, p, _ in gh.sent]
         self.assertEqual(methods, [("POST", "repos/dfinity/dre/git/refs"),
                                    ("PUT", "repos/dfinity/dre/contents/release-index.yaml"),
@@ -151,11 +154,11 @@ class ReleaseTest(unittest.TestCase):
 
     def test_an_open_pr_is_brought_up_to_the_tested_commit(self) -> None:
         gh = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299",
-                                               "state": "open", "number": 2299}])
+                                               "state": "open", "number": 2299, "node_id": "PR_9"}])
         gh.responses[INDEX_BRANCH] = contents(release.with_base(INDEX, RC, OLD))  # an earlier try's commit
         gh.write_answers[("PATCH", "repos/dfinity/dre/pulls/2299")] = {}
         pr = release.open_base_pr(gh, RC, TIP, "https://ci/run")
-        self.assertEqual(pr, release.BasePR("open", "https://github.com/dfinity/dre/pull/2299"))
+        self.assertEqual(pr, release.BasePR("open", "https://github.com/dfinity/dre/pull/2299", True))
         put = [b for m, _, b in gh.sent if m == "PUT"][0]
         self.assertEqual(base64.b64decode(put["content"]).decode(), release.with_base(INDEX, RC, TIP))
         patch = [b for m, _, b in gh.sent if m == "PATCH"][0]
@@ -179,7 +182,35 @@ class ReleaseTest(unittest.TestCase):
     def test_auto_merge_failing_keeps_the_pr(self) -> None:
         gh = gh_for(run(), token="t")
         gh.write_answers[("POST", "graphql")] = weekly.GitHubError("no", 403)
-        self.assertEqual(release.open_base_pr(gh, RC, TIP, "").state, "opened")
+        self.assertEqual(release.open_base_pr(gh, RC, TIP, ""),
+                         release.BasePR("opened", "https://github.com/dfinity/dre/pull/2300", False))
+
+    def test_graphql_errors_are_not_success(self) -> None:
+        gh = gh_for(run(), token="t")
+        gh.write_answers[("POST", "graphql")] = {"data": {"enablePullRequestAutoMerge": None},
+                                                 "errors": [{"message": "not allowed"}]}
+        self.assertFalse(release.set_auto_merge(gh, "PR_1", True))
+        gh.write_answers[("POST", "graphql")] = {"data": None}
+        self.assertFalse(release.set_auto_merge(gh, "PR_1", False))
+        gh.write_answers[("POST", "graphql")] = dre_writes()[("POST", "graphql")]
+        self.assertTrue(release.set_auto_merge(gh, "PR_1", False))
+
+    def test_main_is_read_at_one_commit(self) -> None:
+        gh = gh_for(run(), token="t")
+        # main moved on after the bot pinned m1: a concurrent edit the branch must not undo
+        gh.responses[INDEX_MAIN] = contents(INDEX.replace("# keep me", "# a concurrent edit"))
+        release.open_base_pr(gh, RC, TIP, "")
+        self.assertIn(INDEX_AT_M1, gh.paths)
+        self.assertNotIn(INDEX_MAIN, gh.paths)
+        self.assertEqual(gh.sent[0][2], {"ref": f"refs/heads/release-bot/base-{RC}", "sha": "m1"})
+
+    def test_with_entry_moves_only_its_own_entry(self) -> None:
+        old = release.with_base(INDEX, RC, OLD)
+        self.assertEqual(release.with_entry(old, RC, TIP), release.with_base(INDEX, RC, TIP))
+        self.assertEqual(release.with_entry(INDEX, RC, TIP), release.with_base(INDEX, RC, TIP))
+        edited = old.replace("      - name: base\n        version: " + OLD,
+                             "      - name: base\n        version: " + OLD + "\n        security_fix: true", 1)
+        self.assertEqual(release.with_entry(edited, RC, TIP), edited)  # DRE's edit stays
 
 
 class ThinkTest(unittest.TestCase):
@@ -540,6 +571,57 @@ class BotBaseTest(unittest.TestCase):
         bot2.turn()
         self.assertEqual(len(self.thoughts), 1)  # cached: no new call within the hour
         self.assertEqual(gh.sent, [])
+
+    def test_resume_turns_auto_merge_back_on_only_when_green(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["weekly"]["base"] = {"pr": "https://github.com/dfinity/dre/pull/2300", "prPaused": True, "held": True}
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent resume", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "resume_base"})
+        open_pr = [{"html_url": "https://github.com/dfinity/dre/pull/2300", "state": "open",
+                    "number": 2300, "node_id": "PR_1"}]
+        red = gh_for(run(conclusion="failure", attempt=4), token="t", pulls=open_pr)
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), red)
+        bot.turn()
+        posts = self.posts(fake)
+        self.assertIn("once Release Testing is green", posts[0])
+        self.assertIn("Release Testing failed", posts[1])
+        self.assertEqual(red.sent, [])  # red: auto-merge stays off
+        green = gh_for(run(), token="t", pulls=open_pr)
+        green.write_answers[("PATCH", "repos/dfinity/dre/pulls/2300")] = {}
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 11, 20, tzinfo=UTC), green)
+        bot2.turn()
+        self.assertIn("auto-merge is back on for https://github.com/dfinity/dre/pull/2300", self.posts(fake2)[0])
+        self.assertIn("enablePullRequestAutoMerge", [b for m, _, b in green.sent if m == "POST"][-1]["query"])
+        self.assertNotIn("prPaused", self.base())
+
+    def test_a_full_reply_budget_defers_the_base_step(self) -> None:
+        self.thread = [{"id": f"MSG-{i}", "author": "M-999", "replyTo": "MSG-Q", "createdAt": i,
+                        "text": f"#{1000 + i}"} for i in range(1, 6)]
+        self.thread.append({"id": "MSG-9", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 9,
+                            "text": "@Release Agent hold base", "mentions": [EXPECTED_MEMBER]})
+        self.ai = ai({"action": "hold_base"})
+        gh = gh_for(run(), token="t")
+        for i in range(1, 6):
+            gh.responses[f"repos/dfinity/ic/pulls/{1000 + i}"] = None
+        bot, _ = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        self.assertIn("waits for the messages still to answer", bot.turn())
+        self.assertEqual(gh.sent, [])  # nothing opened before the hold is read
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 11, 2, tzinfo=UTC), gh)
+        bot2.turn()
+        self.assertIn("Holding base", self.posts(fake2)[0])
+        self.assertEqual(gh.sent, [])
+
+    def test_a_recovered_pr_without_auto_merge_asks_dre(self) -> None:
+        open_pr = [{"html_url": "https://github.com/dfinity/dre/pull/2300", "state": "open",
+                    "number": 2300, "node_id": "PR_1"}]
+        gh = gh_for(run(), token="t", pulls=open_pr)
+        gh.write_answers[("PATCH", "repos/dfinity/dre/pulls/2300")] = {}
+        gh.write_answers[("POST", "graphql")] = {"errors": [{"message": "auto-merge not allowed"}]}
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertIn("couldn't turn on its auto-merge: DRE please merge it", self.posts(fake)[0])
 
     def test_news_when_base_is_due(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = []

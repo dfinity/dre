@@ -667,8 +667,10 @@ class Bot:
         if not self.base_window_open(w):
             return False
         b = w.get("base") or {}
-        if b.get("pr") or b.get("listed") or b.get("held") or b.get("stopped"):
+        if b.get("listed") or b.get("held") or b.get("stopped"):
             return False
+        if b.get("pr") and not b.get("prPaused"):
+            return False  # on its way: the PR merges by itself
         checked = b.get("checkedAt")
         return not checked or (self.now() - dt.datetime.fromisoformat(checked)).total_seconds() >= BASE_CHECK_S
 
@@ -738,7 +740,7 @@ class Bot:
             say_once("saidReady", t["sha"], release.ready_text(rc, t["sha"]))
             save()
             return f"{rc} ready, no GitHub token to open the PR"
-        pr = release.open_base_pr(self.github, rc, t["sha"], t["url"])
+        pr = release.open_base_pr(self.github, rc, t["sha"], t["url"], auto_merge=True)
         if pr.state == "listed":
             b["listed"] = True
             save()
@@ -753,9 +755,18 @@ class Bot:
                      f"leaving base for {rc} to DRE this week.")
             save()
             return f"{pr.url} was closed; base left to DRE"
+        resumed = bool(b.pop("prPaused", False))
         b["pr"] = pr.url
         save()  # before announcing: the PR is what must not be opened twice
-        say_once("saidOpened", pr.url, release.registered_text(rc, t["sha"], pr.url))
+        if not pr.auto_merge:
+            say_once("saidNoAutoMerge", f"{pr.url}@{t['sha']}",
+                     f"{pr.url} adds base for {rc} ({t['sha'][:8]}), but I couldn't turn on its "
+                     "auto-merge: DRE please merge it.")
+        elif resumed:
+            say_once("saidResumed", f"{pr.url}@{t['sha']}",
+                     f"Release Testing passed on {rc} ({t['sha'][:8]}): auto-merge is back on for {pr.url}.")
+        else:
+            say_once("saidOpened", pr.url, release.registered_text(rc, t["sha"], pr.url))
         return f"{pr.state} {pr.url}"
 
     def rules_allow(self, step: str, w: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
@@ -850,6 +861,7 @@ class Bot:
             w["base"] = b
             if b.get("pr"):
                 if self.github.token and release.pr_auto_merge(self.github, b["pr"], False):
+                    b["prPaused"] = True
                     return (f"Holding base for {rc}: I turned off auto-merge on {b['pr']}, so it won't merge "
                             "until DRE merges it or tells me to resume.")
                 return (f"I can't stop {b['pr']} myself: it's open and merges once CI passes. "
@@ -861,9 +873,10 @@ class Bot:
             w["base"] = b
             if not BASE:
                 return "Adding base automatically is switched off (RELEASE_BOT_BASE), so DRE adds it for now."
+            if b.get("pr") and b.get("prPaused"):
+                return (f"OK: I'll turn auto-merge back on for {b['pr']} once Release Testing is green on "
+                        "the branch's tip and DRE's standing instructions allow it.")
             if b.get("pr"):
-                if self.github.token and release.pr_auto_merge(self.github, b["pr"], True):
-                    return f"Base for {rc} is on its way again: auto-merge is back on for {b['pr']}."
                 return f"Base for {rc} is already on its way: {b['pr']}."
             if b.get("stopped"):
                 return f"DRE closed the base PR for {rc}, so base is DRE's this week."
@@ -973,7 +986,9 @@ class Bot:
         note += "." if REPLY else ". Replies are off; nothing was posted."
         if weekly_note:
             note += f" Weekly thread: {weekly_note}."
-        if weekly_on and BASE and not hold_thread_mentions:
+        if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
+            note += " Base release: waits for the messages still to answer."
+        elif weekly_on and BASE and not hold_thread_mentions:
             try:
                 base_note = self.base_turn(self.state.setdefault("weekly", {}))
             except Exception as exc:  # GitHub or the AI failed: try again next turn
