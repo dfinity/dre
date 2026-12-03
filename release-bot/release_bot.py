@@ -16,7 +16,7 @@ Commands:
 
 Chat messages are untrusted data: the loop never copies their text into the
 journal, only message ids and counts. The one exception to "never acts on
-their text" is a mention from a DRE operator (RELEASE_BOT_OPERATORS): the AI
+their text" is a mention from an operator (RELEASE_BOT_OPERATORS, "*" for everyone): the AI
 maps it to one of a few actions, and the code checks and does it (think.py).
 """
 
@@ -76,8 +76,9 @@ REPLY_TEXT = (
 BASE = os.environ.get("RELEASE_BOT_BASE", "0") == "1"
 # Release Testing is checked at most this often, to stay inside GitHub's rate limit.
 BASE_CHECK_S = 600
-# The Open Team member ids of the DRE operators whose mentions the bot treats as
-# instructions (think.py). Everyone else gets the usual answers.
+# The Open Team member ids of the people whose mentions the bot treats as
+# instructions (think.py); "*" means every person. Everyone else gets the usual
+# answers. Each instruction is journaled with who gave it.
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
@@ -195,6 +196,11 @@ def is_person(author: str) -> bool:
     return author.startswith("M-") and author != EXPECTED_MEMBER
 
 
+def is_operator(author: str) -> bool:
+    """May this author instruct the bot? People only, never agents or integrations."""
+    return is_person(author) and ("*" in OPERATORS or author in OPERATORS)
+
+
 def mentions_me(message: dict[str, Any]) -> bool:
     return EXPECTED_MEMBER in (message.get("mentions") or [])
 
@@ -255,6 +261,8 @@ class Bot:
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
     # Seconds for scheduling turns; only differences matter.
     clock: Callable[[], float] = time.monotonic
+    # This turn's instructions, as "<member id> <action>", for the journal.
+    instructed: list[str] = field(default_factory=list)
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -557,7 +565,7 @@ class Bot:
         closes = weekly.closes_at(dt.date.fromisoformat(w["week"]))
         count = 0
         for m in (m for m in people if m.get("id") not in done):
-            operator = m.get("author") in OPERATORS and mentions_me(m)
+            operator = is_operator(str(m.get("author", ""))) and mentions_me(m)
             if operators_only and not operator:
                 continue  # requests are closed: only DRE's instructions are taken
             if not wants_answer(m):
@@ -643,7 +651,7 @@ class Bot:
         closed = bool(w.get("closed"))
         return any(m.get("replyTo") == w["root"] and not m.get("deleted")
                    and is_person(m.get("author", "")) and m.get("id") not in done
-                   and (m.get("author") in OPERATORS and mentions_me(m) if closed else wants_answer(m))
+                   and (is_operator(str(m.get("author", ""))) and mentions_me(m) if closed else wants_answer(m))
                    for m in thread)
 
     # ---- the base release (release.py) and DRE's instructions (think.py) ----
@@ -848,6 +856,7 @@ class Bot:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
             return THINK_FAILED_TEXT
         action = choice["action"]
+        self.instructed.append(f"{m.get('author', '?')} {action}")
         rc = w.get("rc") or ""
         b: dict[str, Any] = dict(w.get("base") or {})
         if action in ("hold_base", "resume_base", "register_base") and not rc:
@@ -917,6 +926,7 @@ class Bot:
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
         self.replies_left = MAX_REPLIES_PER_TURN
+        self.instructed = []
         weekly_on = THREAD and REPLY
         weekly_note = ""
         # If the weekly step fails, which thread it owns may be unknown: hold
@@ -957,7 +967,7 @@ class Bot:
                 # A DRE operator's mention is an instruction; it is worked out only
                 # if reply() decides to answer, so a repeat costs no AI call.
                 instruct: Callable[[], str] | None = None
-                if r.get("author") in OPERATORS:
+                if is_operator(str(r.get("author", ""))):
                     instruct = functools.partial(self.instruction, r, self.state.setdefault("weekly", {}))
                 if self.reply(r, instruct):
                     handled.append(r.get("id", "?"))
@@ -986,6 +996,9 @@ class Bot:
         note += "." if REPLY else ". Replies are off; nothing was posted."
         if weekly_note:
             note += f" Weekly thread: {weekly_note}."
+        if self.instructed:
+            # Who asked for what, by member id: the message text never goes in the journal.
+            note += f" Instructions: {', '.join(self.instructed[:10])}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:

@@ -437,6 +437,20 @@ class BotBaseTest(unittest.TestCase):
         self.assertIn(weekly.NO_PR_TEXT, self.posts(fake)[0])
         self.assertNotIn("held", self.base())
 
+    def test_star_lets_every_person_instruct_and_journals_who(self) -> None:
+        self.thread = [{"id": "MSG-1", "author": "M-999", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent hold base", "mentions": [EXPECTED_MEMBER]},
+                       {"id": "MSG-2", "author": "A-5", "replyTo": "MSG-Q", "createdAt": 3,
+                        "text": "@Release Agent resume", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "hold_base"})
+        with mock.patch.object(release_bot, "OPERATORS", frozenset({"*"})):
+            bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(), token="t"))
+            note = bot.turn()
+        self.assertEqual(len(self.thoughts), 1)  # the person; never the agent
+        self.assertIn("Holding base", self.posts(fake)[0])
+        self.assertIn("Instructions: M-999 hold_base.", note)
+        self.assertNotIn("hold base", note)  # ids and actions only, never the text
+
     def test_status_from_a_top_level_mention(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = [person_mention(7, author=OPERATOR, createdAt=5_000)]
         self.ai = ai({"action": "status"})
