@@ -14,7 +14,18 @@ py_binary(
     name = "release-bot",
     main = "release_bot.py",
     srcs = ["release_bot.py", "weekly.py"],
+    # release_bot.py imports weekly as a top-level module; the binary
+    # doesn't put its own directory on sys.path otherwise.
+    imports = ["."],
     tags = ["typecheck"],
+)
+
+# Runs the packaged binary itself, which the unit tests don't.
+sh_test(
+    name = "release_bot_starts_test",
+    srcs = ["starts_test.sh"],
+    args = ["$(rootpath :release-bot)"],
+    data = [":release-bot"],
 )
 
 py_test(
