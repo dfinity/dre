@@ -14,7 +14,7 @@ The plan this is part of is in `docs/zero-touch-release/agent-brief.md` (Compone
 
 Each turn checks in with Open Agents and skips the turn if the bot is paused. It reads its Open Messaging mentions and answers each one in `#eng-release` in its thread, with a fixed acknowledgement (no AI yet). It then writes a note to the run journal, sends a heartbeat and schedules its next turn.
 
-Turns follow the agent's schedule in Open Agents (`every 60m`). In between, every minute (`RELEASE_BOT_POLL_S`), the runner looks for news with read-only queries: a person's mention in `#eng-release` not answered yet, a reply in the open weekly thread that names a PR or mentions the bot, or a weekly thread due to close. News gets a turn right away, without a heartbeat, and such early turns are at least 75 seconds apart: Open Agents allows 120 journal writes an hour, and a turn writes two or three.
+Turns follow the agent's schedule in Open Agents (`every 60m`). In between, every 5 seconds (`RELEASE_BOT_POLL_S`; queries are free, and Open Messaging's web app looks as often), and the moment the 75-second gap after a turn ends, the runner looks for news with read-only queries: a person's mention in `#eng-release` not answered yet, a reply in the open weekly thread that names a PR or mentions the bot, or a weekly thread due to close. News gets a turn right away, without a heartbeat, and such early turns are at least 75 seconds apart: Open Agents allows 120 journal writes an hour, and a turn writes two or three.
 
 Guardrails:
 
@@ -62,7 +62,7 @@ It says each merge in the weekly thread, and once for any notes PR it won't merg
 
 ## Woken by Open Messaging (optional)
 
-With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HOOK_PORT` (8080) for Open Messaging's outgoing webhook on #eng-release (`hook.py`), so it answers within seconds instead of within a minute. A delivery must carry a valid `x-msg-signature` (HMAC-SHA256 over `"<x-msg-timestamp>.<body>"` with the hook's secret) and a timestamp within 5 minutes. It only wakes the loop: the body is never parsed, kept or logged, and the bot reads its mentions itself, so a request carries no authority. A client gets 10 s for each read and for the whole body, and at most 16 connections are handled at once (more are closed unanswered), so a stalled one can't hold the listener. Early turns stay at least 75 s apart; a wake inside that gap is answered as soon as it ends. Polling every minute continues as a fallback.
+With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HOOK_PORT` (8080) for Open Messaging's outgoing webhook on #eng-release (`hook.py`), so it answers within seconds instead of within a minute or so. A delivery must carry a valid `x-msg-signature` (HMAC-SHA256 over `"<x-msg-timestamp>.<body>"` with the hook's secret) and a timestamp within 5 minutes. It only wakes the loop: the body is never parsed, kept or logged, and the bot reads its mentions itself, so a request carries no authority. A client gets 10 s for each read and for the whole body, and at most 16 connections are handled at once (more are closed unanswered), so a stalled one can't hold the listener. Early turns stay at least 75 s apart; a wake inside that gap is answered as soon as it ends. Polling every 5 seconds continues as a fallback.
 
 ## DRE's instructions
 
@@ -70,7 +70,7 @@ Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instru
 
 | Action | What the bot does |
 | --- | --- |
-| `status` | looks at Release Testing now and reports where the week stands |
+| `status` | reports, in plain words written by the AI from the bot's own facts, where the week stands and what happens next (who does what, and when) |
 | `register_base` | adds base as soon as Release Testing is green (never while it's red) |
 | `hold_base` / `resume_base` | stops or restarts the base step for this week |
 | `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
@@ -102,7 +102,7 @@ Environment variables:
 | `RELEASE_BOT_REPLY` | `1` | `0` turns thread replies off: the runner then only reads and reports |
 | `RELEASE_BOT_THREAD` | `0` | `1` runs the weekly feature-build thread |
 | `RELEASE_BOT_CLOSE_HOUR_UTC` | `14` | the hour (UTC) on Friday when requests close |
-| `RELEASE_BOT_POLL_S` | `60` | seconds between looks for news between turns (at least 15) |
+| `RELEASE_BOT_POLL_S` | `5` | seconds between looks for news between turns (at least 5) |
 | `RELEASE_BOT_HOOK_SECRET_FILE` | (none) | the Open Messaging webhook's signing secret; set, the bot listens for the webhook |
 | `RELEASE_BOT_HOOK_PORT` | `8080` | where the webhook listener listens |
 | `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |

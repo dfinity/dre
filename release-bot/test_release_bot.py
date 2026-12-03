@@ -493,13 +493,23 @@ class PollTest(unittest.TestCase):
         fake = FakeCanisters(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}))
         bot = Bot(call=fake, clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
                   state_file=self.dir / "state.json")
-        bot.has_news = lambda: clock.t >= 600  # type: ignore[method-assign]
+        looks: list[float] = []
+
+        def has_news() -> bool:
+            looks.append(clock.t)
+            return clock.t >= 600
+
+        bot.has_news = has_news  # type: ignore[method-assign]
         self.run_until(bot, clock, 650)
+        # The first look is the moment the turn gap ends, then one every POLL_S.
+        self.assertEqual(looks[:3], [release_bot.MIN_TURN_GAP_S, release_bot.MIN_TURN_GAP_S + release_bot.POLL_S,
+                                     release_bot.MIN_TURN_GAP_S + 2 * release_bot.POLL_S])
         ends = [args for _, m, args in fake.calls if m == "agentEndTurn"]
         self.assertEqual(len(ends), 2)
         self.assertEqual(ends[0], f"(opt ({1_000 + 3600 * 1_000_000_000} : int))")
-        # The early turn at 600 s says the next run is still at 3600 s: 3000 s away.
-        self.assertEqual(ends[1], f"(opt ({1_000 + 3000 * 1_000_000_000} : int))")
+        # The early turn at the first look from 600 s on says the next run is still at 3600 s.
+        early = next(t for t in looks if t >= 600)
+        self.assertEqual(ends[1], f"(opt ({1_000 + int(3600 - early) * 1_000_000_000} : int))")
 
     def test_a_slow_early_turn_reports_the_same_scheduled_run(self) -> None:
         clock = FakeClock()
@@ -547,11 +557,14 @@ class PollTest(unittest.TestCase):
         answers[(OPEN_AGENTS, "agentCheckIn")] = check_in
         bot = Bot(call=FakeCanisters(answers), clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
                   state_file=self.dir / "state.json")
-        bot.has_news = lambda: clock.t >= 240  # type: ignore[method-assign]
+        bot.has_news = lambda: clock.t >= 220  # type: ignore[method-assign]
         self.run_until(bot, clock, 400)
         failed = [t for t in attempts if t >= 200]
-        # The early turn at 240 s fails; the scheduled one due at 250 s waits the 60 s backoff.
-        self.assertEqual(failed[:2], [240, 300])
+        # The early turn at the first look from 220 s on (looks at 75 s, then every
+        # POLL_S) fails; the scheduled one due at 250 s waits the 60 s backoff.
+        gap, poll = release_bot.MIN_TURN_GAP_S, release_bot.POLL_S
+        first = gap + -(-(220 - gap) // poll) * poll
+        self.assertEqual(failed[:2], [first, first + 60])
 
     def test_no_role_means_no_polling_reads(self) -> None:
         clock = FakeClock()

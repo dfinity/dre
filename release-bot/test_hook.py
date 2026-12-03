@@ -179,7 +179,7 @@ class LoopWakeTest(unittest.TestCase):
             clock.sleep(seconds)
             if len(sleeps) == 1:
                 bot.wake.set()  # a delivery arrives during the first wait
-            if len(sleeps) == 4:
+            if looks:
                 raise KeyboardInterrupt
 
         def has_news() -> bool:
@@ -190,9 +190,10 @@ class LoopWakeTest(unittest.TestCase):
         bot.has_news = has_news  # type: ignore[method-assign]
         with self.assertRaises(KeyboardInterrupt):
             bot.run()
-        # Turn at 0; the wake lands at 60, inside the 75 s gap: the next wait is the 15 s left.
-        self.assertEqual(sleeps[:2], [60, release_bot.MIN_TURN_GAP_S - 60])
-        self.assertEqual(looks[0], release_bot.MIN_TURN_GAP_S)
+        # Turn at 0; the wake lands inside the 75 s gap: no look before the gap
+        # ends, and one the moment it does, which is also when it would look anyway.
+        self.assertLess(sleeps[0], release_bot.MIN_TURN_GAP_S)
+        self.assertEqual(looks, [release_bot.MIN_TURN_GAP_S])
 
     def test_a_real_wake_cuts_the_wait_short(self) -> None:
         bot = Bot(call=FakeCanisters({}), state_file=self.dir / "state.json")
