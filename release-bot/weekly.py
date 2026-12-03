@@ -177,8 +177,8 @@ class GitHub:
             found = self.get(f"{IC_REPO}/git/ref/heads/{rc}")
             return str(found["object"]["sha"]) if found else None
 
-    def rc_branch(self, day: dt.date) -> str | None:
-        """The release candidate cut on `day` (the earliest, if several), or None yet.
+    def rc_branches(self, day: dt.date) -> list[str]:
+        """Every branch named rc--<day>_*, sorted: the day's release candidates and their feature builds.
 
         Asks git first: `git ls-remote` doesn't count against the GitHub API's
         rate limit, which the cluster shares with other workloads. Falls back
@@ -187,11 +187,15 @@ class GitHub:
         pattern = f"rc--{day.isoformat()}_*"
         try:
             out = self.ls_remote(IC_GIT_URL, pattern)
-            names = sorted(line.split("\t", 1)[1].removeprefix("refs/heads/")
-                           for line in out.splitlines() if "\t" in line)
+            return sorted(line.split("\t", 1)[1].removeprefix("refs/heads/")
+                          for line in out.splitlines() if "\t" in line)
         except (OSError, subprocess.SubprocessError):
             refs = self.get(f"{IC_REPO}/git/matching-refs/heads/rc--{day.isoformat()}_") or []
-            names = sorted(str(r["ref"]).removeprefix("refs/heads/") for r in refs)
+            return sorted(str(r["ref"]).removeprefix("refs/heads/") for r in refs)
+
+    def rc_branch(self, day: dt.date) -> str | None:
+        """The release candidate cut on `day` (the earliest, if several), or None yet."""
+        names = self.rc_branches(day)
         return names[0] if names else None
 
     def pr_status(self, number: int, rc: str) -> str:

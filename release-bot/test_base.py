@@ -31,6 +31,11 @@ INDEX_MAIN = "repos/dfinity/dre/contents/release-index.yaml?ref=main"
 INDEX_AT_M1 = "repos/dfinity/dre/contents/release-index.yaml?ref=m1"  # main's commit, pinned first
 INDEX_BRANCH = f"repos/dfinity/dre/contents/release-index.yaml?ref=release-bot/base-{RC}"
 PULLS = f"repos/dfinity/dre/pulls?head=dfinity:release-bot/base-{RC}&state=all&per_page=1"
+# DRE cut a second release candidate the same day after Release Testing failed on the first.
+RECUT = "rc--2026-12-03_11-52"
+RECUT_TIP = "d3a3e2bbf45554f2bd8164b877df31f9ff758740"
+RECUT_RUNS = f"repos/dfinity/ic/actions/workflows/release-testing.yml/runs?branch={RECUT}&per_page=1"
+THU_REFS = "repos/dfinity/ic/git/matching-refs/heads/rc--2026-12-03_"
 INDEX = f"""# Documentation: https://dfinity.github.io/dre/release.html
 ignored_proposals:
   - 142125 # keep me
@@ -94,6 +99,16 @@ def gh_for(testing: dict[str, Any], tip: str = TIP, index: str = INDEX, token: s
     }, dre_writes(), token=token)
 
 
+def recut_gh(first: dict[str, Any], second: dict[str, Any], index: str = INDEX, token: str = "",
+             refs: tuple[str, ...] = (RC, RC + "-enable-heap-limits", RECUT)) -> WritingGitHub:
+    """GitHub with the morning's RC (Release Testing `first`) and a later one cut that day (`second`)."""
+    gh = gh_for(first, index=index, token=token)
+    gh.responses[THU_REFS] = [{"ref": f"refs/heads/{r}"} for r in refs]
+    gh.responses[RECUT_RUNS] = second
+    gh.responses[f"repos/dfinity/ic/git/ref/heads/{RECUT}"] = {"object": {"sha": RECUT_TIP}}
+    return gh
+
+
 def ai(payload: dict[str, Any]) -> dict[str, Any]:
     """agentThink's answer: an Anthropic Messages response holding `payload` as JSON text."""
     return {"ok": True, "message": "",
@@ -109,6 +124,24 @@ class ReleaseTest(unittest.TestCase):
         red = release.release_testing(gh_for(run(conclusion="failure", attempt=3)), RC)
         self.assertEqual((red.state, red.run), ("red", "47027813732/3"))
         self.assertEqual(release.release_testing(gh_for(run(conclusion="cancelled")), RC).state, "red")
+
+    def test_the_first_cut_that_passed_is_the_release_candidate(self) -> None:
+        red, green = run(conclusion="failure", attempt=3), run(sha=RECUT_TIP)
+        branches = [RC, RC + "-enable-heap-limits", RECUT]
+        gh = recut_gh(red, green)
+        rc, t = release.week_testing(gh, RC, branches)
+        self.assertEqual((rc, t.state, t.sha), (RECUT, "green", RECUT_TIP))
+        self.assertFalse(any("enable-heap-limits" in p for p in gh.paths))  # feature builds aren't candidates
+        # The morning's passed: it stays the one, whatever came later.
+        self.assertEqual(release.week_testing(recut_gh(run(), green), RC, branches)[0], RC)
+        # None passed yet: the latest cut is the one being worked on.
+        rc, t = release.week_testing(recut_gh(red, run("in_progress", None, sha=RECUT_TIP)), RC, branches)
+        self.assertEqual((rc, t.state), (RECUT, "running"))
+        # Green on a commit that's no longer the branch's tip isn't green yet.
+        rc, t = release.week_testing(recut_gh(red, run(sha=TIP)), RC, branches)
+        self.assertEqual((rc, t.state), (RECUT, "running"))
+        # Only the question's RC known (no branch listing): it alone counts.
+        self.assertEqual(release.week_testing(gh_for(red), RC, [])[0], RC)
 
     def test_with_base_adds_the_entry_on_top_and_keeps_the_rest(self) -> None:
         new = release.with_base(INDEX, RC, TIP)
@@ -287,6 +320,43 @@ class BotBaseTest(unittest.TestCase):
 
     def base(self) -> dict[str, Any]:
         return dict(json.loads((self.dir / "state.json").read_text())["weekly"].get("base") or {})
+
+    def test_a_recut_that_passed_is_followed(self) -> None:
+        gh = recut_gh(run(conclusion="failure", attempt=3), run(sha=RECUT_TIP))
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 16, 0, tzinfo=UTC), gh)
+        bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 2, posts)
+        self.assertIn(f"A new release candidate, {RECUT}, was cut after {RC}", posts[0])
+        self.assertIn(f"Release Testing passed on {RECUT}: base (d3a3e2bb) is ready", posts[1])
+        state = json.loads((self.dir / "state.json").read_text())["weekly"]
+        self.assertEqual(state["rc"], RECUT)  # feature-build requests are checked against it too
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 16, 20, tzinfo=UTC), gh)
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])  # said once
+
+    def test_a_recut_opens_its_own_base_pr(self) -> None:
+        gh = recut_gh(run(conclusion="failure", attempt=3), run(sha=RECUT_TIP), token="t")
+        recut_pulls = f"repos/dfinity/dre/pulls?head=dfinity:release-bot/base-{RECUT}&state=all&per_page=1"
+        gh.responses[recut_pulls] = []
+        gh.responses[f"repos/dfinity/dre/contents/release-index.yaml?ref=release-bot/base-{RECUT}"] = contents(INDEX)
+        bot, _ = self.bot(dt.datetime(2026, 12, 3, 16, 0, tzinfo=UTC), gh)
+        note = bot.turn()
+        self.assertIn("https://github.com/dfinity/dre/pull/2300", note)
+        put = next(body for method, path, body in gh.sent if method == "PUT")
+        text = base64.b64decode(put["content"]).decode()
+        self.assertIn(f"  - rc_name: {RECUT}\n    versions:\n      - name: base\n        version: {RECUT_TIP}\n", text)
+        self.assertNotIn(f"rc_name: {RC}\n", text)
+
+    def test_no_switch_when_dre_listed_the_mornings(self) -> None:
+        gh = recut_gh(run(conclusion="failure", attempt=3), run(sha=RECUT_TIP), token="t",
+                      index=release.with_base(INDEX, RC, TIP))
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 16, 0, tzinfo=UTC), gh)
+        note = bot.turn()
+        self.assertIn(f"{RC} is already in release-index.yaml", note)
+        self.assertEqual(self.posts(fake), [])
+        self.assertEqual(gh.sent, [])
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["weekly"]["rc"], RC)
 
     def test_red_is_said_once_per_run(self) -> None:
         gh = gh_for(run(conclusion="failure", attempt=3))

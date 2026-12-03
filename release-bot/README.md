@@ -43,6 +43,7 @@ It is off until the feature teams agree to the Thursday-to-Friday-afternoon wind
 With `RELEASE_BOT_BASE=1` (and the weekly thread on), the bot also takes the step DRE did by hand every Thursday: adding the release candidate's base to `release-index.yaml` (`release.py`).
 
 - It watches **Release Testing** (`dfinity/ic`'s `release-testing.yml`) on the RC branch, at most every 10 minutes. Only the latest run counts, and only for the commit at the branch's tip.
+- When Release Testing fails, DRE may cut another RC the same day (`rc--2026-12-03_11-52` after `rc--2026-12-03_03-27`). The bot looks at every RC cut on the week's Thursday (feature builds aside) and follows the first, in cut order, that passed; with none passed yet, the latest. When it moves to another RC it says so in the thread, and checks feature-build requests against it too. If DRE already listed one of the day's RCs in `release-index.yaml`, it stays with that one.
 - **Red:** it says so in the weekly thread, once per failed attempt, and waits.
 - **Green:** with `GITHUB_TOKEN` (contents and pull-request write on `dfinity/dre`), it opens the PR adding the four-line entry and turns on auto-merge, then says so in the thread. The release controller takes it from there. Without a token it says base is ready, once, and DRE adds it.
 - It stops at Sunday 18:00 UTC, when Airflow computes the week's rollout, and does nothing if `rc_name` is already in the index.

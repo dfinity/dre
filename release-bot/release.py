@@ -27,6 +27,8 @@ BRANCH_PREFIX = "release-bot/base-"
 RC_NAME_RE = re.compile(r"^\s*- rc_name:\s*(\S+)\s*$", re.M)
 RELEASES_RE = re.compile(r"^releases:[ \t]*\n", re.M)
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+# A release candidate's own branch; feature builds add a suffix (rc--2026-11-20_03-19-enable-heap-limits).
+PLAIN_RC_RE = re.compile(r"^rc--\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\Z")
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,40 @@ def release_testing(gh: GitHub, rc: str) -> Testing:
         state = "green" if r.get("conclusion") == "success" else "red"
     return Testing(state, str(r.get("head_sha", "")), f"{r.get('id', '')}/{r.get('run_attempt', 1)}",
                    str(r.get("html_url", "")))
+
+
+def tip_testing(gh: GitHub, rc: str) -> Testing:
+    """Release Testing on `rc`, counted green only if it tested the branch's tip."""
+    t = release_testing(gh, rc)
+    if t.state == "green" and t.sha != gh.rc_tip(rc):
+        return Testing("running", t.sha, t.run, t.url)  # the tip moved on: wait for its run
+    return t
+
+
+def week_testing(gh: GitHub, rc: str, branches: list[str]) -> tuple[str, Testing]:
+    """Which of the day's release candidates to release, and its Release Testing.
+
+    When Release Testing fails on the morning's release candidate, DRE cuts
+    another one the same day (rc--2026-12-03_11-52 after rc--2026-12-03_03-27).
+    The first, in cut order, that passed at its tip is the one to release;
+    with none passed yet, the latest cut is the one being worked on. `rc` is
+    the one the week's question named; `branches` are the day's rc-- branches
+    (feature builds, with a suffix, are left out).
+    """
+    rcs = sorted({b for b in branches if PLAIN_RC_RE.match(b)} | {rc})
+    latest = (rc, Testing("none"))
+    for name in rcs:
+        t = tip_testing(gh, name)
+        if t.state == "green":
+            return name, t
+        latest = (name, t)
+    return latest
+
+
+def listed_rc(gh: GitHub, rcs: list[str]) -> str | None:
+    """The first of `rcs` that release-index.yaml on main lists, if any."""
+    text = read_index(gh, "main")[0]
+    return next((rc for rc in rcs if registered(text, rc)), None)
 
 
 def registered(index_text: str, rc: str) -> bool:
@@ -81,11 +117,6 @@ def read_index(gh: GitHub, ref: str) -> tuple[str, str]:
     if not data:
         raise GitHubError(f"{INDEX} not found at {ref}")
     return base64.b64decode(data["content"]).decode(), str(data["sha"])
-
-
-def index_lists(gh: GitHub, rc: str) -> bool:
-    """Does release-index.yaml on main already list `rc`?"""
-    return registered(read_index(gh, "main")[0], rc)
 
 
 @dataclass(frozen=True)

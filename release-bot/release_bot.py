@@ -691,11 +691,21 @@ class Bot:
 
     def look_at_testing(self, w: dict[str, Any]) -> dict[str, Any]:
         """Read Release Testing for the week's RC into w["base"]. Reads only; returns the base state."""
-        rc = w["rc"]
         b: dict[str, Any] = dict(w.get("base") or {})
-        t = release.release_testing(self.github, rc)
-        if t.state == "green" and t.sha != self.github.rc_tip(rc):
-            t = release.Testing("running", t.sha, t.run, t.url)  # the tip moved on: wait for its run
+        cut = self.github.rc_branches(dt.date.fromisoformat(w["week"]))
+        b["cut"] = sorted({c for c in cut if release.PLAIN_RC_RE.match(c)} | {w["rc"]})
+        rc, t = release.week_testing(self.github, w["rc"], cut)
+        if rc != w["rc"]:
+            listed = release.listed_rc(self.github, b["cut"])
+            if listed:
+                # DRE already registered one of the day's release candidates: that's the one.
+                b["listed"] = True
+                rc = listed
+            else:
+                # Another release candidate cut that day is the one now (see
+                # week_testing): feature-build requests and base follow it.
+                b["switchedFrom"] = w["rc"]
+            w["rc"] = rc
         b["checkedAt"] = self.now().isoformat()
         b["testing"] = {"state": t.state, "sha": t.sha, "run": t.run, "url": t.url}
         b["fresh"] = True  # not acted on yet
@@ -730,6 +740,14 @@ class Bot:
                 save()  # recorded before it is said: at worst it's never said, never twice
                 self.post(text, reply_to=w["root"])
 
+        switched = b.pop("switchedFrom", "")
+        if switched:
+            say_once("saidRc", rc, f"A new release candidate, {rc}, was cut after {switched}, so I'm "
+                     "following it now: I check feature-build requests against it, and base is "
+                     "added once Release Testing passes on it.")
+        if b.get("listed"):
+            save()
+            return f"{rc} is already in release-index.yaml"
         if b.get("held") or b.get("stopped"):
             save()
             return f"{rc} held"
@@ -740,10 +758,11 @@ class Bot:
         if t["state"] != "green":
             save()
             return f"{rc} waiting, Release Testing {t['state']}"
-        if release.index_lists(self.github, rc):
+        listed = release.listed_rc(self.github, list(b.get("cut") or [rc]))
+        if listed:
             b["listed"] = True
             save()
-            return f"{rc} is already in release-index.yaml"
+            return f"{listed} is already in release-index.yaml"
         w["base"] = b  # the rule check's facts must see this look, not the last one
         allowed, why = self.rules_allow(f"add base for {rc} ({t['sha'][:8]}) to release-index.yaml", w, b)
         if not allowed:
