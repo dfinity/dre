@@ -1,0 +1,265 @@
+"""Tests for merging the week's release notes PRs (notes.py) and the bot's notes step."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import notes
+import release
+import release_bot
+from release_bot import EXPECTED_MEMBER, OPEN_AGENTS, OPEN_MESSAGING, Bot
+from test_base import INDEX, OPERATOR, RC, TIP, WritingGitHub, ai, gh_for, run
+from test_release_bot import FakeCanisters, loop_answers
+from weekly import GitHubError
+
+UTC = dt.timezone.utc
+FEATURE = "f80a8c35b50d6b155be5ba3a8803f68162d5c52a"
+OTHER = "eb8309488f14e1415ff6567bd706d514a5167b94"
+PULLS_OPEN = "repos/dfinity/dre/pulls?state=open&base=main&per_page=100"
+FRI_10 = dt.datetime(2026, 12, 4, 10, 5, tzinfo=UTC)
+# This week's entry, base and one feature build, above last week's.
+LISTED = INDEX.replace("releases:\n", f"""releases:
+  - rc_name: {RC}
+    versions:
+      - name: base
+        version: {TIP}
+      - name: enable-heap-limits
+        version: {FEATURE}
+        changelog_base:
+          GuestOS:
+            rc_name: {RC}
+            name: base
+""", 1)
+
+
+def notes_pr(number: int, version: str, os_kind: str, author: str = notes.AUTHOR,
+             title: str | None = None) -> dict[str, Any]:
+    return {"number": number, "html_url": f"https://github.com/dfinity/dre/pull/{number}",
+            "title": title or f"chore(release): Elect version {version} as {os_kind} candidate for rollout",
+            "user": {"login": author}, "head": {"sha": f"head{number}"}}
+
+
+def add_pr(gh: WritingGitHub, pr: dict[str, Any], checks: str = "success", files: list[Any] | None = None) -> None:
+    """Answers for one notes PR: its files, its check runs and its (empty) commit statuses."""
+    version, os_kind = notes.TITLE_RE.match(pr["title"]).groups()  # type: ignore[union-attr]
+    n, sha = pr["number"], pr["head"]["sha"]
+    gh.responses.setdefault(PULLS_OPEN, []).append(pr)
+    gh.responses[f"repos/dfinity/dre/pulls/{n}/files?per_page=10"] = (
+        files if files is not None else [{"filename": f"{notes.NOTES_DIRS[os_kind]}/{version}.md", "status": "added"}])
+    runs: list[dict[str, Any]] = [{"status": "completed", "conclusion": "success"},
+                                  {"status": "completed", "conclusion": "skipped"}]
+    if checks == "running":
+        runs.append({"status": "in_progress", "conclusion": None})
+    elif checks == "failure":
+        runs.append({"status": "completed", "conclusion": "failure"})
+    gh.responses[f"repos/dfinity/dre/commits/{sha}/check-runs?per_page=100"] = {"check_runs": runs}
+    gh.responses[f"repos/dfinity/dre/commits/{sha}/status"] = {"state": "pending", "total_count": 0}
+    gh.write_answers[("PUT", f"repos/dfinity/dre/pulls/{n}/merge")] = {"merged": True}
+
+
+class NotesTest(unittest.TestCase):
+    def test_week_versions_reads_the_entry_only(self) -> None:
+        self.assertEqual(notes.week_versions(LISTED, RC), [TIP, FEATURE])
+        self.assertEqual(notes.week_versions(LISTED, "rc--2026-11-27_03-20"), [OTHER])
+        self.assertEqual(notes.week_versions(INDEX, RC), [])
+
+    def test_expected_is_guestos_for_each_version_and_hostos_for_base(self) -> None:
+        self.assertEqual(notes.expected([TIP, FEATURE]), [(TIP, "GuestOS"), (FEATURE, "GuestOS"), (TIP, "HostOS")])
+        self.assertEqual(notes.expected([]), [])
+
+    def test_only_the_release_controllers_notes_prs_count(self) -> None:
+        gh = gh_for(run())
+        gh.responses[PULLS_OPEN] = [
+            notes_pr(1, TIP, "GuestOS"),
+            notes_pr(2, TIP, "HostOS"),
+            notes_pr(3, TIP, "GuestOS", author="someone"),
+            notes_pr(4, TIP, "GuestOS", title=f"chore(release): Elect version {TIP} as GuestOS candidate"),
+        ]
+        self.assertEqual([(p.number, p.os_kind) for p in notes.open_notes_prs(gh)], [(1, "GuestOS"), (2, "HostOS")])
+
+    def test_readiness(self) -> None:
+        def state(checks: str = "success", files: list[Any] | None = None, status: dict[str, Any] | None = None) -> str:
+            gh = gh_for(run())
+            add_pr(gh, notes_pr(7, TIP, "HostOS"), checks, files)
+            if status:
+                gh.responses["repos/dfinity/dre/commits/head7/status"] = status
+            return notes.readiness(gh, notes.open_notes_prs(gh)[0])
+
+        self.assertEqual(state(), "ready")
+        self.assertEqual(state("running"), "waiting")
+        self.assertEqual(state("failure"), "failed")
+        self.assertEqual(state(status={"state": "pending", "total_count": 1}), "waiting")
+        self.assertEqual(state(status={"state": "failure", "total_count": 1}), "failed")
+        self.assertEqual(state(files=[{"filename": f"hostos-releases/{TIP}.md", "status": "added"},
+                                      {"filename": "release-index.yaml", "status": "modified"}]), "unexpected")
+        self.assertEqual(state(files=[{"filename": f"hostos-releases/{TIP}.md", "status": "modified"}]), "unexpected")
+        gh = gh_for(run())
+        add_pr(gh, notes_pr(8, TIP, "GuestOS"))
+        gh.responses["repos/dfinity/dre/commits/head8/check-runs?per_page=100"] = {"check_runs": []}
+        self.assertEqual(notes.readiness(gh, notes.open_notes_prs(gh)[0]), "waiting")  # CI not started
+
+    def test_merge_pins_the_checked_commit(self) -> None:
+        gh = gh_for(run())
+        add_pr(gh, notes_pr(9, TIP, "GuestOS"))
+        pr = notes.open_notes_prs(gh)[0]
+        self.assertTrue(notes.merge(gh, pr))
+        self.assertEqual(gh.sent[-1], ("PUT", "repos/dfinity/dre/pulls/9/merge",
+                                       {"merge_method": "squash", "sha": "head9"}))
+        gh.write_answers[("PUT", "repos/dfinity/dre/pulls/9/merge")] = GitHubError("moved", 409)
+        self.assertFalse(notes.merge(gh, pr))
+
+
+class BotNotesTest(unittest.TestCase):
+    """The bot's notes step, in the weekly thread."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        for name, value in (("THREAD", True), ("REPLY", True), ("BASE", True), ("NOTES", True),
+                            ("OPERATORS", frozenset({OPERATOR}))):
+            patcher = mock.patch.object(release_bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.thread: list[dict[str, Any]] = []
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        self.answers[(OPEN_MESSAGING, "listThread")] = lambda _a: list(self.thread)
+        self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": True, "id": "MSG-P", "message": ""}
+        self.thoughts: list[str] = []
+        self.ai: Any = ai({"action": "none", "reply": "hello"})
+
+        def agent_think(args: str) -> Any:
+            self.thoughts.append(args)
+            return self.ai
+
+        self.answers[(OPEN_AGENTS, "agentThink")] = agent_think
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"}})
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write_state(self, weekly_state: dict[str, Any], **extra: Any) -> None:
+        (self.dir / "state.json").write_text(json.dumps({"weekly": weekly_state, **extra}))
+
+    def bot(self, now: dt.datetime, gh: WritingGitHub) -> tuple[Bot, FakeCanisters]:
+        fake = FakeCanisters(self.answers)
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", github=gh, now=lambda: now)
+        bot.load_state()
+        return bot, fake
+
+    def posts(self, fake: FakeCanisters) -> list[str]:
+        return [args for _, m, args in fake.calls if m == "postMessage"]
+
+    def merges(self, gh: WritingGitHub) -> list[str]:
+        return [path for method, path, _ in gh.sent if method == "PUT" and path.endswith("/merge")]
+
+    def gh(self) -> WritingGitHub:
+        gh = gh_for(run(), index=LISTED, token="t")
+        gh.responses[PULLS_OPEN] = []
+        return gh
+
+    def test_nothing_before_friday_morning(self) -> None:
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, _ = self.bot(dt.datetime(2026, 12, 4, 9, 55, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertEqual(self.merges(gh), [])
+        self.assertNotIn(PULLS_OPEN, gh.paths)
+
+    def test_ready_notes_are_merged_once_and_said(self) -> None:
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        add_pr(gh, notes_pr(2302, TIP, "HostOS"))
+        add_pr(gh, notes_pr(2303, OTHER, "GuestOS"))  # last week's version: not this week's to merge
+        add_pr(gh, notes_pr(2304, FEATURE, "GuestOS"), checks="running")
+        bot, fake = self.bot(FRI_10, gh)
+        note = bot.turn()
+        self.assertEqual(self.merges(gh), ["repos/dfinity/dre/pulls/2301/merge", "repos/dfinity/dre/pulls/2302/merge"])
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 2, posts)
+        self.assertIn(f"I merged the GuestOS release notes for {TIP[:8]}", posts[0])
+        self.assertIn(f"I merged the HostOS release notes for {TIP[:8]}", posts[1])
+        self.assertIn(f"waiting: GuestOS {FEATURE[:8]} (checks running)", note)
+        # Ten minutes later the feature build's checks passed; the merged ones are gone from the list.
+        gh.responses[PULLS_OPEN] = []
+        add_pr(gh, notes_pr(2304, FEATURE, "GuestOS"))
+        for path in (f"replica-releases/{TIP}.md", f"hostos-releases/{TIP}.md"):
+            gh.responses[f"repos/dfinity/dre/contents/{path}?ref=main"] = {"sha": "x"}
+        bot2, fake2 = self.bot(FRI_10 + dt.timedelta(minutes=5), gh)
+        bot2.turn()
+        self.assertEqual(len(self.merges(gh)), 2)  # looked five minutes ago: not yet
+        bot3, fake3 = self.bot(FRI_10 + dt.timedelta(minutes=11), gh)
+        bot3.turn()
+        self.assertEqual(self.merges(gh)[-1], "repos/dfinity/dre/pulls/2304/merge")
+        self.assertEqual(len(self.posts(fake3)), 1)
+        self.assertIn("merged so far", bot3.facts(bot3.state["weekly"]))
+
+    def test_a_failing_check_is_said_once_and_not_merged(self) -> None:
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"), checks="failure")
+        bot, fake = self.bot(FRI_10, gh)
+        bot.turn()
+        self.assertEqual(self.merges(gh), [])
+        self.assertIn("a check failed on it. DRE please take a look", self.posts(fake)[0])
+        bot2, fake2 = self.bot(FRI_10 + dt.timedelta(minutes=11), gh)
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_a_hold_stops_the_merge(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300", "held": True}})
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, _ = self.bot(FRI_10, gh)
+        self.assertIn("Release notes: held by DRE", bot.turn())
+        self.assertEqual(self.merges(gh), [])
+
+    def test_standing_instructions_are_asked_before_merging(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"}},
+                         rules=["don't propose before Rüdiger read the notes"])
+        self.ai = ai({"allow": False, "why": "Rüdiger hasn't read the notes"})
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, fake = self.bot(FRI_10, gh)
+        bot.turn()
+        self.assertEqual(self.merges(gh), [])
+        self.assertIn("I'm not merging them: Rüdiger hasn't read the notes", self.posts(fake)[0])
+        self.assertIn("release notes PR", self.thoughts[0])
+
+    def test_without_a_token_or_switched_off_nothing_happens(self) -> None:
+        gh = gh_for(run(), index=LISTED, token="")
+        gh.responses[PULLS_OPEN] = []
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, _ = self.bot(FRI_10, gh)
+        bot.turn()
+        self.assertNotIn(PULLS_OPEN, gh.paths)
+        with mock.patch.object(release_bot, "NOTES", False):
+            gh2 = self.gh()
+            add_pr(gh2, notes_pr(2301, TIP, "GuestOS"))
+            bot2, _ = self.bot(FRI_10, gh2)
+            bot2.turn()
+            self.assertNotIn(PULLS_OPEN, gh2.paths)
+
+    def test_hold_after_base_merged_holds_the_notes(self) -> None:
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent don't propose yet", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "hold_base"})
+        gh = self.gh()
+        gh.responses["repos/dfinity/dre/pulls/2300"] = {"merged_at": "2026-12-03T16:30:00Z", "state": "closed"}
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertIn(f"Holding the release for {RC}", self.posts(fake)[0])
+        state = json.loads((self.dir / "state.json").read_text())["weekly"]
+        self.assertTrue(state["base"]["held"])
+
+
+if __name__ == "__main__":
+    unittest.main()
