@@ -420,6 +420,16 @@ class BotNotesTest(unittest.TestCase):
         before, _ = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), self.gh())
         self.assertIn("from Friday 10:00 UTC I merge them", before.next_steps(w))  # the promise before the window
 
+    def test_missing_release_state_isnt_a_passed_cutoff(self) -> None:
+        bot, _ = self.bot(FRI_10, self.gh())
+        recovered = {"week": "2026-12-03", "root": "MSG-Q", "rc": ""}  # Friday recovery: no RC known
+        no_root = {"week": "2026-12-03", "rc": RC, "base": {"listed": True}}
+        for w in (recovered, no_root):
+            text = bot.facts(w) + bot.next_steps(w)
+            self.assertNotIn("cutoff", text)
+        self.assertIn("Base: waits for this week's release candidate.", bot.facts(recovered))
+        self.assertIn("I merge them", bot.next_steps(no_root))
+
 
 if __name__ == "__main__":
     unittest.main()

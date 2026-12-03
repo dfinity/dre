@@ -682,9 +682,14 @@ class Bot:
         """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
         if not (w.get("week") and w.get("rc") and w.get("root")):
             return False
-        week = dt.date.fromisoformat(w["week"])
-        sunday = week + dt.timedelta(days=3)
-        return self.now() < dt.datetime(sunday.year, sunday.month, sunday.day, 18, tzinfo=dt.timezone.utc)
+        return not self.past_cutoff(w)
+
+    def past_cutoff(self, w: dict[str, Any]) -> bool:
+        """Has the week's Sunday 18:00 UTC cutoff passed? Time only: missing state isn't a passed cutoff."""
+        if not w.get("week"):
+            return False
+        sunday = dt.date.fromisoformat(w["week"]) + dt.timedelta(days=3)
+        return self.now() >= dt.datetime(sunday.year, sunday.month, sunday.day, 18, tzinfo=dt.timezone.utc)
 
     def base_due(self, w: dict[str, Any]) -> bool:
         """Is it time to look at Release Testing for this week's base again?"""
@@ -972,7 +977,9 @@ class Bot:
             lines.append("Base: already in release-index.yaml.")
         elif b.get("held"):
             lines.append("Base: held by DRE until they say to resume.")
-        elif not self.base_window_open(w):
+        elif not w.get("rc"):
+            lines.append("Base: waits for this week's release candidate.")
+        elif self.past_cutoff(w):
             lines.append("Base: not in release-index.yaml, and Sunday's 18:00 UTC cutoff has passed.")
         elif self.auto_base():
             lines.append("Base: added to release-index.yaml automatically once Release Testing is green.")
@@ -983,7 +990,7 @@ class Bot:
         if NOTES:
             if not self.github.token:
                 notes_line = "Release notes PRs: DRE merges them (I have no GitHub token to merge them)"
-            elif self.base_window_open(w):
+            elif not self.past_cutoff(w):
                 notes_line = (f"Release notes PRs: merged automatically from Friday {NOTES_HOUR_UTC:02d}:00 UTC "
                               "once their checks pass, which submits the proposals")
             else:
@@ -1003,7 +1010,7 @@ class Bot:
         t = b.get("testing") or {}
         rc = w.get("rc") or ""
         merged_notes = (w.get("notes") or {}).get("merged") or []
-        if NOTES and self.github.token and self.base_window_open(w):
+        if NOTES and self.github.token and not self.past_cutoff(w):
             proposals = (f"from Friday {NOTES_HOUR_UTC:02d}:00 UTC I merge them once their checks pass, "
                          "which makes the release controller submit the proposals")
         elif NOTES and self.github.token:
@@ -1028,7 +1035,7 @@ class Bot:
         if b.get("pr"):
             return (f"the base PR {b['pr']} has to merge ({self.base_pr_merging(b)}); then the release "
                     f"controller opens the release notes PRs, and {proposals}; {after}.")
-        if not self.base_window_open(w):
+        if self.past_cutoff(w):
             return (f"nothing from me on base: Sunday's 18:00 UTC cutoff passed without base for {rc} in "
                     "release-index.yaml, so whether it still goes in is DRE's call.")
         if self.auto_base():
