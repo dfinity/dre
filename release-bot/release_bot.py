@@ -679,11 +679,13 @@ class Bot:
                      " may not have been listed.")
         return note
 
-    def iteration(self, heartbeat: bool = True) -> int:
-        """Check in and, unless paused, take one turn. Returns seconds to the next scheduled turn.
+    def iteration(self, heartbeat: bool = True, next_in_s: float | None = None) -> int:
+        """Check in and, unless paused, take one turn. Returns the spec's interval in seconds.
 
         Raises on a failed canister call outside the turn itself; `run` backs off.
-        Early turns (someone is waiting) skip the heartbeat: each is a journal write.
+        Early turns (someone is waiting) skip the heartbeat, a journal write, and
+        pass `next_in_s`: the scheduled turn stays when it was, and Open Agents
+        is told so. Otherwise the next run is reported one interval from now.
         """
         ci = self.check_in()
         if not ci.get("ok"):
@@ -725,7 +727,7 @@ class Bot:
                     self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
         finally:
             # A begun turn is always ended, so Open Agents schedules the next one.
-            next_ns = self.now_ns() + interval * 1_000_000_000
+            next_ns = self.now_ns() + int((interval if next_in_s is None else next_in_s) * 1_000_000_000)
             try:
                 ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
                 if not ended.get("ok"):
@@ -757,14 +759,25 @@ class Bot:
                     self.log(f"Looking for news failed: {str(exc)[:300]}")
             if scheduled or early:
                 try:
-                    delay = self.iteration(heartbeat=scheduled)
+                    if scheduled:
+                        interval = self.iteration(heartbeat=True)
+                    else:
+                        # An early turn leaves the schedule alone: the scheduled
+                        # turn and its heartbeat still come when they were due.
+                        self.iteration(heartbeat=False, next_in_s=max(next_turn - self.clock(), 0))
                     failures = 0
+                    backoff = None
                 except Exception as exc:  # a transient failure must not stop the runner
                     failures += 1
-                    delay = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
-                    self.log(f"Iteration failed ({failures} in a row), retrying in {delay}s: {str(exc)[:300]}")
-                last_turn = now
-                next_turn = now + delay
+                    backoff = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+                    self.log(f"Iteration failed ({failures} in a row), retrying in {backoff}s: {str(exc)[:300]}")
+                # Measured from when the attempt ended: slow calls don't eat the wait.
+                after = self.clock()
+                last_turn = after
+                if backoff is not None:
+                    next_turn = after + backoff if scheduled else min(next_turn, after + backoff)
+                elif scheduled:
+                    next_turn = after + interval
                 if once:
                     return
             self.sleep(max(min(POLL_S, next_turn - self.clock()), 1))

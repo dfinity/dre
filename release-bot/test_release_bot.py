@@ -402,6 +402,26 @@ class FailureTest(unittest.TestCase):
         # While backing off, it doesn't look for news either: the canisters may be down.
         self.assertNotIn("listMentions", fake.methods())
 
+    def test_the_backoff_starts_when_a_slow_attempt_ends(self) -> None:
+        clock = FakeClock()
+        attempts: list[float] = []
+
+        def slow_and_down(_args: str) -> Any:
+            attempts.append(clock.t)
+            if len(attempts) == 3:
+                raise KeyboardInterrupt
+            clock.t += 500  # the call hangs, then fails
+            raise CallError("agentCheckIn failed: timeout")
+
+        answers = loop_answers({}, check_in={})
+        answers[(OPEN_AGENTS, "agentCheckIn")] = slow_and_down
+        bot = Bot(call=FakeCanisters(answers), sleep=clock.sleep, clock=clock.now, log=lambda _m: None,
+                  state_file=self.dir / "state.json")
+        with self.assertRaises(KeyboardInterrupt):
+            bot.run()
+        # Each wait is the full backoff after the 500 s attempt, not what's left of it.
+        self.assertEqual([b - a for a, b in zip(attempts, attempts[1:])], [500 + 60, 500 + 120])
+
 
 class PollTest(unittest.TestCase):
     """Between scheduled turns the bot looks for news and answers early."""
@@ -450,18 +470,33 @@ class PollTest(unittest.TestCase):
         begun: list[float] = []
         real_iteration = bot.iteration
 
-        def iteration(heartbeat: bool = True) -> int:
+        def iteration(heartbeat: bool = True, next_in_s: float | None = None) -> int:
             begun.append(clock.t)
-            return real_iteration(heartbeat)
+            return real_iteration(heartbeat, next_in_s)
 
         bot.iteration = iteration  # type: ignore[method-assign]
         bot.has_news = lambda: True  # type: ignore[method-assign]
-        self.run_until(bot, clock, 900)
+        self.run_until(bot, clock, 7300)
         gaps = [b - a for a, b in zip(begun, begun[1:])]
         self.assertTrue(gaps and all(g >= release_bot.MIN_TURN_GAP_S for g in gaps), gaps)
         # Under Open Agents' 120 journal writes an hour, even with news every minute.
         writes = sum(fake.methods().count(m) for m in ("agentBeginTurn", "journalAppend", "agentHeartbeat"))
-        self.assertLessEqual(writes * 3600 / 900, 120)
+        self.assertLessEqual(writes * 3600 / 7300, 120)
+        # Early turns don't push the schedule back: the hourly heartbeats still come.
+        self.assertEqual(fake.methods().count("agentHeartbeat"), 3)  # at 0, 3600 and 7200 s
+
+    def test_an_early_turn_reports_the_scheduled_next_run(self) -> None:
+        clock = FakeClock()
+        fake = FakeCanisters(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}))
+        bot = Bot(call=fake, clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json")
+        bot.has_news = lambda: clock.t >= 600  # type: ignore[method-assign]
+        self.run_until(bot, clock, 650)
+        ends = [args for _, m, args in fake.calls if m == "agentEndTurn"]
+        self.assertEqual(len(ends), 2)
+        self.assertEqual(ends[0], f"(opt ({1_000 + 3600 * 1_000_000_000} : int))")
+        # The early turn at 600 s says the next run is still at 3600 s: 3000 s away.
+        self.assertEqual(ends[1], f"(opt ({1_000 + 3000 * 1_000_000_000} : int))")
 
     def test_quiet_means_no_early_turn(self) -> None:
         clock = FakeClock()
