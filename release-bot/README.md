@@ -87,7 +87,7 @@ Environment variables:
 | `RELEASE_BOT_CLOSE_HOUR_UTC` | `14` | the hour (UTC) on Friday when requests close |
 | `RELEASE_BOT_POLL_S` | `60` | seconds between looks for news between turns (at least 15) |
 | `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |
-| `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions |
+| `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |
 
