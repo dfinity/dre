@@ -1,0 +1,28 @@
+name: Feature build checks
+
+# Only when the feature-build files or their checker change, so an expired
+# entry or an IC API outage never blocks unrelated release PRs.
+on:
+  pull_request:
+    paths:
+      - "feature-builds.yaml"
+      - "feature-owners.yaml"
+      - "scripts/feature_builds_check.py"
+      - "release-controller/feature_builds.py"
+      - ".github/workflows/feature-builds.yaml"
+  workflow_dispatch:
+
+jobs:
+  feature_builds:
+    runs-on:
+      labels: dre-runner-custom
+    # This image is based on ubuntu:20.04
+    container: ghcr.io/dfinity/dre/actions-runner:6413f2909a49329ecbf5371ee7ddf07a9799b625
+    name: Check feature builds and their owners
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check feature-builds.yaml and feature-owners.yaml
+        run: |
+          rye sync
+          export PYTHONPATH=$PWD/release-controller
+          rye run python3 scripts/feature_builds_check.py
