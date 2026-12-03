@@ -298,6 +298,10 @@ class BotNotesTest(unittest.TestCase):
         self.assertIn("it's past 11:00 UTC", self.posts(fake)[0])
 
     def test_the_registered_recut_is_found_without_the_base_step(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"}},
+                         rules=["only merge notes for the re-cut"])
+        self.ai = ai({"allow": True, "why": "it's the re-cut"})
         index = INDEX.replace("releases:\n", f"releases:\n  - rc_name: {RECUT}\n    versions:\n"
                                               f"      - name: base\n        version: {RECUT_TIP}\n", 1)
         gh = gh_for(run(), index=index, token="t")
@@ -308,6 +312,7 @@ class BotNotesTest(unittest.TestCase):
             bot, _ = self.bot(FRI_10, gh)  # the state still names the morning's RC
             bot.turn()
         self.assertEqual(self.merges(gh), ["repos/dfinity/dre/pulls/2301/merge"])
+        self.assertIn(f"Release candidate: {RECUT}.", self.thoughts[0])  # the rule check names the re-cut
 
     def test_each_prs_refusal_is_kept_for_the_hour(self) -> None:
         self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,

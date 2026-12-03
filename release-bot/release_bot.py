@@ -894,7 +894,7 @@ class Bot:
                 check.pop("ruleCheck")
             allowed, why = self.rules_allow(
                 f"merge the {pr.os_kind} release notes PR for {pr.version[:8]} ({pr.url}), "
-                "which makes the release controller submit its proposal", w, check)
+                "which makes the release controller submit its proposal", {**w, "rc": rc}, check)
             checks[str(pr.number)] = check
             n["ruleChecks"] = checks
             if not self.notes_window_open(w):
