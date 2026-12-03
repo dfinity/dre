@@ -15,8 +15,8 @@ Automates the process of proposing new releases for IC HostOS and GuestOS.
         - name: base
           version: 2e921c9adfc71f3edc96a9eb5d85fc742e7d8a9f
   ```
-2. Relevant teams are notified with a link to a Google document for them to review the release notes.  In parallel, placeholder post is created in the forum to prepare for publication of the release notes.
-3. Once the Google document is reviewed (all teams crossed out), PR will be created with release notes.
+2. The release notes are drafted in a Google document.  In parallel, placeholder post is created in the forum to prepare for publication of the release notes.
+3. Once no team is left to cross out in the Google document, PR will be created with release notes.  No team is listed for GuestOS or HostOS (`RELEASE_NOTES_REVIEWERS` in `release_notes_composer.py`), so the PR is created as soon as the notes are drafted.
 4. Once that PR is merged, the proposal will be placed and the placeholder forum post is updated with the final release notes.
 5. Once trusted neurons have voted to adopt the proposal, the adopted release can be rolled out (beyond the scope of release controller).
 

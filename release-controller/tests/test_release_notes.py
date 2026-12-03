@@ -331,7 +331,7 @@ def test_hostos_release_notes(ic_repo: GitRepo) -> None:
 
 <span style="color: red">Please cross-out your team once you finished the review</span>
 
-- @node-team
+
 
 # Release Notes for [release-2025-04-16_11-12-base](https://github.com/dfinity/ic/tree/release-2025-04-16_11-12-base) (`c9210f4d299546658760465d7fde93913989f70b`)
 This release is based on changes since [release-2025-04-11_13-20-base](https://dashboard.internetcomputer.org/release/579b8ba3a31341f354f4ddb3d60ac44548a91bc2) (`579b8ba3a31341f354f4ddb3d60ac44548a91bc2`).
