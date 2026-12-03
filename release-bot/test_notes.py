@@ -260,6 +260,43 @@ class BotNotesTest(unittest.TestCase):
         state = json.loads((self.dir / "state.json").read_text())["weekly"]
         self.assertTrue(state["base"]["held"])
 
+    def test_notes_alone_work_without_the_base_step(self) -> None:
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        with mock.patch.object(release_bot, "BASE", False):
+            bot, _ = self.bot(FRI_10, gh)
+            bot.turn()
+        self.assertEqual(self.merges(gh), ["repos/dfinity/dre/pulls/2301/merge"])
+
+    def test_due_notes_wake_the_bot(self) -> None:
+        gh = self.gh()
+        bot, _ = self.bot(dt.datetime(2026, 12, 4, 9, 59, tzinfo=UTC), gh)
+        self.assertFalse(bot.notes_due(bot.state["weekly"]))
+        bot2, _ = self.bot(FRI_10, gh)
+        self.assertTrue(bot2.notes_due(bot2.state["weekly"]))
+        self.assertTrue(bot2.has_news())
+        bot2.turn()
+        bot3, _ = self.bot(FRI_10 + dt.timedelta(minutes=5), gh)
+        self.assertFalse(bot3.notes_due(bot3.state["weekly"]))  # looked five minutes ago
+
+    def test_an_earlier_approval_is_asked_again_before_merging(self) -> None:
+        step = (f"merge the GuestOS release notes PR for {TIP[:8]} (https://github.com/dfinity/dre/pull/2301), "
+                "which makes the release controller submit its proposal")
+        rule = "don't propose after 11:00 UTC"
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300"},
+                          "notes": {"ruleCheck": {"key": f"{step}|{rule}", "at": FRI_10.isoformat(),
+                                                  "allow": True, "why": "before 11:00"}}},
+                         rules=[rule])
+        self.ai = ai({"allow": False, "why": "it's past 11:00 UTC"})
+        gh = self.gh()
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, fake = self.bot(dt.datetime(2026, 12, 4, 11, 1, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertEqual(self.merges(gh), [])
+        self.assertEqual(len(self.thoughts), 1)  # asked again, not taken from the cache
+        self.assertIn("it's past 11:00 UTC", self.posts(fake)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

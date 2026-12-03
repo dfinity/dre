@@ -51,7 +51,9 @@ The release controller drafts each version's release notes and opens a PR adding
 
 - only PRs opened by the release controller (`sa-github-api`), for a version listed under this week's RC in `release-index.yaml` on main, that add that version's notes file and nothing else;
 - once every check on the PR has passed, squash-merged at the commit that was checked;
-- not while DRE holds the week (`hold_base` holds the notes too), and only if DRE's standing instructions allow it.
+- not while DRE holds the week (`hold_base` holds the notes too), and only if DRE's standing instructions allow it, asked right before each merge (a "no" is kept for an hour, a "yes" never is).
+
+The step has its own switch and works with `RELEASE_BOT_BASE=0` too. While it's due, the bot wakes for it between scheduled turns, like the base step.
 
 It says each merge in the weekly thread, and once for any notes PR it won't merge (a failing check, or more than the notes file).
 - **Red:** it says so in the weekly thread, once per failed attempt, and waits.

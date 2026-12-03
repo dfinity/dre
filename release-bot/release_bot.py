@@ -551,7 +551,7 @@ class Bot:
                 self.save_state()
             answered = self.answer_thread(w)
             parts.append(f"answered {answered} reply(ies) in the {w['week']} thread")
-        elif OPERATORS and BASE and self.base_window_open(w):
+        elif OPERATORS and (BASE or NOTES) and self.base_window_open(w):
             # Requests are closed, but base is still being worked on until Sunday:
             # DRE's instructions in the thread still count.
             answered = self.answer_thread(w, operators_only=True)
@@ -650,12 +650,12 @@ class Bot:
         if not THREAD:
             return False
         w = self.state.get("weekly") or {}
-        if BASE and self.base_due(w):
+        if (BASE and self.base_due(w)) or self.notes_due(w):
             return True  # time to look at Release Testing again, closed thread or not
         if not w.get("root") or not w.get("week"):
             return False
         if w.get("closed"):
-            if not (OPERATORS and BASE and self.base_window_open(w)):
+            if not (OPERATORS and (BASE or NOTES) and self.base_window_open(w)):
                 return False
         elif self.now() >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
             return True  # time to close it
@@ -818,6 +818,16 @@ class Bot:
         return self.now() >= dt.datetime(friday.year, friday.month, friday.day, NOTES_HOUR_UTC,
                                          tzinfo=dt.timezone.utc)
 
+    def notes_due(self, w: dict[str, Any]) -> bool:
+        """Is it time to look at the notes PRs again? Reads the state only."""
+        if not (NOTES and self.github.token and w.get("rc") and w.get("root") and self.notes_window_open(w)):
+            return False
+        b = w.get("base") or {}
+        if b.get("held") or b.get("stopped"):
+            return False
+        checked = (w.get("notes") or {}).get("checkedAt")
+        return not checked or (self.now() - dt.datetime.fromisoformat(checked)).total_seconds() >= BASE_CHECK_S
+
     def notes_turn(self, w: dict[str, Any]) -> str:
         """Merge this week's release notes PRs once their checks pass (notes.py).
 
@@ -870,6 +880,8 @@ class Bot:
                 say_once(f"refused:{pr.number}", pr.head_sha, notes.refused_text(pr, state))
                 waiting.append(f"{label} ({state})")
                 continue
+            if (n.get("ruleCheck") or {}).get("allow"):
+                n.pop("ruleCheck")  # a merge is final: never on an approval from an earlier look
             allowed, why = self.rules_allow(
                 f"merge the {pr.os_kind} release notes PR for {pr.version[:8]} ({pr.url}), "
                 "which makes the release controller submit its proposal", w, n)
@@ -1136,15 +1148,17 @@ class Bot:
                 base_note = f"skipped this turn ({journal_reason(exc)})"
             if base_note:
                 note += f" Base release: {base_note}."
-            if NOTES:
-                try:
-                    notes_note = self.notes_turn(self.state.setdefault("weekly", {}))
-                except Exception as exc:  # GitHub or the AI failed: try again next turn
-                    self.state = dict(self.committed)
-                    self.log(f"Notes step failed: {str(exc)[:300]}")
-                    notes_note = f"skipped this turn ({journal_reason(exc)})"
-                if notes_note:
-                    note += f" Release notes: {notes_note}."
+        if weekly_on and NOTES and not hold_thread_mentions and self.replies_left <= 0:
+            note += " Release notes: wait for the messages still to answer."
+        elif weekly_on and NOTES and not hold_thread_mentions:
+            try:
+                notes_note = self.notes_turn(self.state.setdefault("weekly", {}))
+            except Exception as exc:  # GitHub or the AI failed: try again next turn
+                self.state = dict(self.committed)
+                self.log(f"Notes step failed: {str(exc)[:300]}")
+                notes_note = f"skipped this turn ({journal_reason(exc)})"
+            if notes_note:
+                note += f" Release notes: {notes_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
         # that the cursor now moves past: say so in the journal.
