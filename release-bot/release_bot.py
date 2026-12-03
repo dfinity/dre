@@ -89,6 +89,13 @@ ALLOWED_METHODS = {
 
 DEFAULT_INTERVAL_S = 3600
 MIN_INTERVAL_S = 60
+# Between turns the bot looks for news (read-only queries, no journal rows)
+# every POLL_S seconds, and takes a turn early when someone is waiting for it.
+POLL_S = max(int(os.environ.get("RELEASE_BOT_POLL_S", "60")), 15)
+# Open Agents allows 120 journal writes an hour. A turn takes two (the run and
+# its row) plus a heartbeat on scheduled turns: early turns at most every 75 s
+# stay under the limit.
+MIN_TURN_GAP_S = 75
 NOT_LINKED_SLEEP_S = 300
 # Open Messaging caps a listMentions page at 50.
 MENTIONS_PAGE = 50
@@ -164,6 +171,18 @@ def is_person(author: str) -> bool:
     return author.startswith("M-") and author != EXPECTED_MEMBER
 
 
+def mentions_me(message: dict[str, Any]) -> bool:
+    return EXPECTED_MEMBER in (message.get("mentions") or [])
+
+
+def wants_answer(message: dict[str, Any]) -> bool:
+    """A reply in the weekly thread is answered if it names a PR or mentions the bot.
+
+    Other replies are people talking to each other: the bot reads them and stays quiet.
+    """
+    return bool(weekly.pr_numbers(str(message.get("text", "")))) or mentions_me(message)
+
+
 class Dfx:
     """Calls canisters on mainnet as the bot's dfx identity."""
 
@@ -210,6 +229,8 @@ class Bot:
     replies_left: int = MAX_REPLIES_PER_TURN
     github: weekly.GitHub = field(default_factory=weekly.GitHub)
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
+    # Seconds for scheduling turns; only differences matter.
+    clock: Callable[[], float] = time.monotonic
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -503,6 +524,9 @@ class Bot:
         closes = weekly.closes_at(dt.date.fromisoformat(w["week"]))
         count = 0
         for m in (m for m in people if m.get("id") not in done):
+            if not wants_answer(m):
+                done.append(str(m["id"]))  # people talking to each other: read, not answered
+                continue
             if self.replies_left <= 0:
                 break  # the turn's reply budget is spent: the rest wait
             # The reply's text is untrusted: only PR numbers are read from it.
@@ -521,6 +545,58 @@ class Bot:
             self.state["weekly"] = dict(w)
             self.save_state()
         return count
+
+    def fetch_mentions(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The mentions after the cursor: (the page as listed, the due ones, oldest first)."""
+        since = to_int(self.state.get("mentionsSinceNs", 0))
+        if "handledAtCursor" in self.state:
+            # Re-query the cursor's own timestamp (listMentions returns only
+            # createdAt > its argument): mentions there not yet handled stay due.
+            done_at_cursor: set[str] | None = set(self.state["handledAtCursor"])
+            query_since = max(since - 1, 0)
+        else:
+            # No ids saved with the cursor (a state from before they were):
+            # everything at its timestamp counts as handled.
+            done_at_cursor = None
+            query_since = since
+        rows = self.call(OPEN_MESSAGING, "listMentions",
+                         f"({query_since} : int, {MENTIONS_PAGE} : nat)", query=True)
+
+        def due(r: dict[str, Any]) -> bool:
+            at = to_int(r.get("createdAt", 0))
+            if at != since:
+                return at > since
+            return done_at_cursor is not None and r.get("id") not in done_at_cursor
+
+        fresh = sorted((r for r in rows if due(r)),
+                       key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
+        return rows, fresh
+
+    def has_news(self) -> bool:
+        """Is someone waiting for the bot? Read-only queries: no turn, no journal row.
+
+        True for a person's mention in RELEASE_CHANNEL not handled yet, a reply
+        in the open weekly thread that names a PR or mentions the bot, or a
+        weekly thread whose closing time has passed.
+        """
+        if not REPLY:
+            return False
+        _, fresh = self.fetch_mentions()
+        if any(r.get("channelId") == RELEASE_CHANNEL and is_person(r.get("author", "")) for r in fresh):
+            return True
+        if not THREAD:
+            return False
+        w = self.state.get("weekly") or {}
+        if not w.get("root") or w.get("closed") or not w.get("week"):
+            return False
+        if self.now() >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
+            return True  # time to close it
+        thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(w['root'])})", query=True)
+        done = set(w.get("answered", [])) | weekly.answered_ids(
+            str(m.get("text", "")) for m in thread if m.get("author") == EXPECTED_MEMBER)
+        return any(m.get("replyTo") == w["root"] and not m.get("deleted")
+                   and is_person(m.get("author", "")) and m.get("id") not in done and wants_answer(m)
+                   for m in thread)
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
@@ -551,28 +627,7 @@ class Bot:
         if weekly_on:
             weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
                                         (self.state.get("weekly") or {}).get("root")] if r}
-        since = to_int(self.state.get("mentionsSinceNs", 0))
-        if "handledAtCursor" in self.state:
-            # Re-query the cursor's own timestamp (listMentions returns only
-            # createdAt > its argument): mentions there not yet handled stay due.
-            done_at_cursor = set(self.state["handledAtCursor"])
-            query_since = max(since - 1, 0)
-        else:
-            # No ids saved with the cursor (a state from before they were):
-            # everything at its timestamp counts as handled.
-            done_at_cursor = None
-            query_since = since
-        rows = self.call(OPEN_MESSAGING, "listMentions",
-                         f"({query_since} : int, {MENTIONS_PAGE} : nat)", query=True)
-
-        def due(r: dict[str, Any]) -> bool:
-            at = to_int(r.get("createdAt", 0))
-            if at != since:
-                return at > since
-            return done_at_cursor is not None and r.get("id") not in done_at_cursor
-
-        fresh = sorted((r for r in rows if due(r)),
-                       key=lambda r: (to_int(r["createdAt"]), str(r.get("id", ""))))
+        rows, fresh = self.fetch_mentions()
         handled: list[str] = []
         ignored = skipped = left = already = in_weekly = 0
         for i, r in enumerate(fresh):
@@ -624,10 +679,11 @@ class Bot:
                      " may not have been listed.")
         return note
 
-    def iteration(self) -> int:
-        """Check in and, unless paused, take one turn. Returns seconds to sleep.
+    def iteration(self, heartbeat: bool = True) -> int:
+        """Check in and, unless paused, take one turn. Returns seconds to the next scheduled turn.
 
         Raises on a failed canister call outside the turn itself; `run` backs off.
+        Early turns (someone is waiting) skip the heartbeat: each is a journal write.
         """
         ci = self.check_in()
         if not ci.get("ok"):
@@ -663,9 +719,10 @@ class Bot:
                 self.state = dict(self.committed)
                 raise
             self.save_state()
-            beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
-            if not beat.get("ok"):
-                self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
+            if heartbeat:
+                beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
+                if not beat.get("ok"):
+                    self.log(f"Open Agents refused the heartbeat: {beat.get('message', '')}")
         finally:
             # A begun turn is always ended, so Open Agents schedules the next one.
             next_ns = self.now_ns() + interval * 1_000_000_000
@@ -679,19 +736,38 @@ class Bot:
         return interval
 
     def run(self, once: bool = False) -> None:
+        """Take a turn on the spec's schedule, and early when someone is waiting.
+
+        Between turns, every POLL_S seconds, `has_news` looks for a mention or a
+        thread reply to answer (queries only). Early turns are at least
+        MIN_TURN_GAP_S apart, and none are taken while backing off from failures.
+        """
         self.load_state()
         failures = 0
+        next_turn = self.clock()  # the first turn is now
+        last_turn: float | None = None
         while True:
-            try:
-                delay = self.iteration()
-                failures = 0
-            except Exception as exc:  # a transient failure must not stop the runner
-                failures += 1
-                delay = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
-                self.log(f"Iteration failed ({failures} in a row), retrying in {delay}s: {str(exc)[:300]}")
-            if once:
-                return
-            self.sleep(delay)
+            now = self.clock()
+            scheduled = now >= next_turn
+            early = False
+            if not scheduled and failures == 0 and (last_turn is None or now - last_turn >= MIN_TURN_GAP_S):
+                try:
+                    early = self.has_news()
+                except Exception as exc:  # reads only: the scheduled turn still comes
+                    self.log(f"Looking for news failed: {str(exc)[:300]}")
+            if scheduled or early:
+                try:
+                    delay = self.iteration(heartbeat=scheduled)
+                    failures = 0
+                except Exception as exc:  # a transient failure must not stop the runner
+                    failures += 1
+                    delay = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+                    self.log(f"Iteration failed ({failures} in a row), retrying in {delay}s: {str(exc)[:300]}")
+                last_turn = now
+                next_turn = now + delay
+                if once:
+                    return
+            self.sleep(max(min(POLL_S, next_turn - self.clock()), 1))
 
 
 def main(argv: list[str] | None = None) -> int:
