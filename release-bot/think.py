@@ -16,7 +16,8 @@ ACTIONS = {
     "status": "report where this week's release stands",
     "register_base": "add this week's release candidate to release-index.yaml "
                      "(done automatically once Release Testing is green; red means wait)",
-    "hold_base": "stop adding base for this week until DRE says to resume",
+    "hold_base": "hold this week's release until DRE says to resume: don't add base, and don't merge "
+                 "the release notes PRs that submit the proposals",
     "resume_base": "undo a hold",
     "add_rule": "remember a standing instruction, checked before every automatic step from now on",
     "remove_rule": "forget a standing instruction, by its number",

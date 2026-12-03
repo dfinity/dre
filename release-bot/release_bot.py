@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, cast
 
 import hook
+import notes
 import release
 import think
 import weekly
@@ -78,6 +79,12 @@ REPLY_TEXT = (
 BASE = os.environ.get("RELEASE_BOT_BASE", "0") == "1"
 # Release Testing is checked at most this often, to stay inside GitHub's rate limit.
 BASE_CHECK_S = 600
+# This week's release notes PRs (notes.py): off unless RELEASE_BOT_NOTES=1. From
+# Friday at RELEASE_BOT_NOTES_HOUR_UTC until Sunday's rollout plan, the bot merges
+# them once their checks pass, which makes the release controller submit the
+# proposals. Needs GITHUB_TOKEN; DRE's hold and standing instructions apply.
+NOTES = os.environ.get("RELEASE_BOT_NOTES", "0") == "1"
+NOTES_HOUR_UTC = int(os.environ.get("RELEASE_BOT_NOTES_HOUR_UTC", "10"))
 # The Open Team member ids of the people whose mentions the bot treats as
 # instructions (think.py); "*" means every person. Everyone else gets the usual
 # answers. Each instruction is journaled with who gave it.
@@ -544,7 +551,7 @@ class Bot:
                 self.save_state()
             answered = self.answer_thread(w)
             parts.append(f"answered {answered} reply(ies) in the {w['week']} thread")
-        elif OPERATORS and BASE and self.base_window_open(w):
+        elif OPERATORS and (BASE or NOTES) and self.base_window_open(w):
             # Requests are closed, but base is still being worked on until Sunday:
             # DRE's instructions in the thread still count.
             answered = self.answer_thread(w, operators_only=True)
@@ -643,12 +650,12 @@ class Bot:
         if not THREAD:
             return False
         w = self.state.get("weekly") or {}
-        if BASE and self.base_due(w):
+        if (BASE and self.base_due(w)) or self.notes_due(w):
             return True  # time to look at Release Testing again, closed thread or not
         if not w.get("root") or not w.get("week"):
             return False
         if w.get("closed"):
-            if not (OPERATORS and BASE and self.base_window_open(w)):
+            if not (OPERATORS and (BASE or NOTES) and self.base_window_open(w)):
                 return False
         elif self.now() >= weekly.closes_at(dt.date.fromisoformat(w["week"])):
             return True  # time to close it
@@ -803,6 +810,118 @@ class Bot:
             say_once("saidOpened", pr.url, release.registered_text(rc, t["sha"], pr.url))
         return f"{pr.state} {pr.url}"
 
+    def notes_window_open(self, w: dict[str, Any]) -> bool:
+        """From Friday at NOTES_HOUR_UTC until base's window closes (Sunday 18:00 UTC)."""
+        if not self.base_window_open(w):
+            return False
+        friday = dt.date.fromisoformat(w["week"]) + dt.timedelta(days=1)
+        return self.now() >= dt.datetime(friday.year, friday.month, friday.day, NOTES_HOUR_UTC,
+                                         tzinfo=dt.timezone.utc)
+
+    def notes_due(self, w: dict[str, Any]) -> bool:
+        """Is it time to look at the notes PRs again? Reads the state only."""
+        if not (NOTES and self.github.token and w.get("rc") and w.get("root") and self.notes_window_open(w)):
+            return False
+        b = w.get("base") or {}
+        if b.get("held") or b.get("stopped"):
+            return False
+        checked = (w.get("notes") or {}).get("checkedAt")
+        return not checked or (self.now() - dt.datetime.fromisoformat(checked)).total_seconds() >= BASE_CHECK_S
+
+    def notes_turn(self, w: dict[str, Any]) -> str:
+        """Merge this week's release notes PRs once their checks pass (notes.py).
+
+        Looks at most every BASE_CHECK_S. Holds when DRE held the week's base,
+        and asks DRE's standing instructions before each merge. Says each merge,
+        and each PR it won't merge, once in the weekly thread. Works on `w` in
+        place and saves it.
+        """
+        if not (NOTES and self.github.token and w.get("rc") and w.get("root") and self.notes_window_open(w)):
+            return ""
+        n: dict[str, Any] = dict(w.get("notes") or {})
+        checked = n.get("checkedAt")
+        if checked and (self.now() - dt.datetime.fromisoformat(checked)).total_seconds() < BASE_CHECK_S:
+            return ""
+        n["checkedAt"] = self.now().isoformat()
+        said: dict[str, str] = dict(n.get("said") or {})
+        rc = w["rc"]
+
+        def save() -> None:
+            n["said"] = said
+            w["notes"] = n
+            self.state["weekly"] = w
+            self.save_state()
+
+        def say_once(key: str, value: str, text: str) -> None:
+            if said.get(key) != value:
+                said[key] = value
+                save()  # recorded before it is said: at worst it's never said, never twice
+                self.post(text, reply_to=w["root"])
+
+        b = w.get("base") or {}
+        if b.get("held") or b.get("stopped"):
+            save()
+            return f"held by DRE for {rc}"
+        index = release.read_index(self.github, "main")[0]
+        # The RC DRE registered may be a later cut of the same day than the one
+        # the question named, and the base step (which follows re-cuts) may be off.
+        cut = self.github.rc_branches(dt.date.fromisoformat(w["week"]))
+        candidates = sorted({c for c in cut if release.PLAIN_RC_RE.match(c)} | {rc})
+        rc = next((c for c in candidates if release.registered(index, c)), rc)
+        versions = notes.week_versions(index, rc)
+        if not versions:
+            save()
+            return f"{rc} isn't in release-index.yaml on main yet"
+        wanted = notes.expected(versions)
+        prs = [p for p in notes.open_notes_prs(self.github) if (p.version, p.os_kind) in wanted]
+        done: list[str] = []
+        waiting: list[str] = []
+        for pr in prs:
+            label = f"{pr.os_kind} {pr.version[:8]}"
+            state = notes.readiness(self.github, pr)
+            if state == "waiting":
+                waiting.append(f"{label} (checks running)")
+                continue
+            if state != "ready":
+                say_once(f"refused:{pr.number}", pr.head_sha, notes.refused_text(pr, state))
+                waiting.append(f"{label} ({state})")
+                continue
+            # Each PR's decision is kept on its own: a "no" stands for the hour, but
+            # a merge is final, so it never rides on a "yes" from an earlier look.
+            checks: dict[str, Any] = dict(n.get("ruleChecks") or {})
+            check: dict[str, Any] = dict(checks.get(str(pr.number)) or {})
+            if (check.get("ruleCheck") or {}).get("allow"):
+                check.pop("ruleCheck")
+            allowed, why = self.rules_allow(
+                f"merge the {pr.os_kind} release notes PR for {pr.version[:8]} ({pr.url}), "
+                "which makes the release controller submit its proposal", {**w, "rc": rc}, check)
+            checks[str(pr.number)] = check
+            n["ruleChecks"] = checks
+            if not self.notes_window_open(w):
+                # The look took long enough to cross Sunday's cutoff: no proposal after it.
+                waiting.append(f"{label} (Sunday's cutoff passed)")
+                break
+            if not allowed:
+                say_once(f"held:{pr.number}", pr.head_sha,
+                         f"The {pr.os_kind} release notes for {pr.version[:8]} ({pr.url}) are ready, but I'm "
+                         f"not merging them: {why} (a standing instruction from DRE).")
+                waiting.append(f"{label} (held by a standing instruction)")
+                continue
+            if not notes.merge(self.github, pr):
+                waiting.append(f"{label} (GitHub refused the merge)")
+                continue
+            n["merged"] = [*(n.get("merged") or []), pr.url]
+            save()  # before announcing: a merge is what must not be retried
+            say_once(f"merged:{pr.number}", pr.head_sha, notes.merged_text(pr))
+            done.append(f"merged {pr.url}")
+        open_now = {(p.version, p.os_kind) for p in prs}
+        missing = [f"{os_kind} {v[:8]}" for v, os_kind in wanted
+                   if (v, os_kind) not in open_now and not notes.published(self.github, v, os_kind)]
+        save()
+        parts = done + [f"waiting: {', '.join(waiting)}"] * bool(waiting)
+        parts += [f"no notes PR yet for {', '.join(missing)}"] * bool(missing)
+        return "; ".join(parts) or f"all notes for {rc} merged"
+
     def rules_allow(self, step: str, w: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
         """Do DRE's standing instructions allow `step` now? Fails closed.
 
@@ -830,11 +949,13 @@ class Bot:
 
     def facts(self, w: dict[str, Any]) -> str:
         """What the bot knows about this week's release, from its own checks. For the AI and for status."""
+        # The time, so standing instructions like "not after 11:00 UTC" can be judged.
+        now = f"Now: {self.now():%A %Y-%m-%d %H:%M} UTC."
         if not w.get("week"):
-            return "There's no weekly release thread yet."
+            return f"{now}\nThere's no weekly release thread yet."
         b = w.get("base") or {}
         t = b.get("testing") or {}
-        lines = [f"Week of Thursday {w['week']}. Release candidate: {w.get('rc') or 'not cut yet'}."]
+        lines = [now, f"Week of Thursday {w['week']}. Release candidate: {w.get('rc') or 'not cut yet'}."]
         if t:
             lines.append(f"Release Testing: {t['state']} on {str(t['sha'])[:8]} ({t['url']}), "
                          f"checked {b.get('checkedAt', '')[:16]} UTC.")
@@ -848,6 +969,11 @@ class Bot:
             lines.append("Base: held by DRE until they say to resume.")
         else:
             lines.append("Base: added to release-index.yaml automatically once Release Testing is green.")
+        merged_notes = (w.get("notes") or {}).get("merged") or []
+        if NOTES:
+            lines.append(f"Release notes PRs: merged automatically from Friday {NOTES_HOUR_UTC:02d}:00 UTC once "
+                         "their checks pass, which submits the proposals"
+                         + (f"; merged so far: {', '.join(merged_notes)}." if merged_notes else "."))
         lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
@@ -896,6 +1022,12 @@ class Bot:
         if action == "hold_base":
             b["held"] = True
             w["base"] = b
+            base_in = b.get("listed") or (b.get("pr") and self.github.token and release.pr_merged(self.github, b["pr"]))
+            if base_in:
+                if NOTES:
+                    return (f"Holding the release for {rc}: base is already in release-index.yaml, and I won't "
+                            "merge its release notes PRs (which submit the proposals) until DRE tells me to resume.")
+                return f"Base for {rc} is already in release-index.yaml; DRE merges the release notes PRs."
             if b.get("pr"):
                 if self.github.token and release.pr_auto_merge(self.github, b["pr"], False):
                     b["prPaused"] = True
@@ -1034,6 +1166,17 @@ class Bot:
                 base_note = f"skipped this turn ({journal_reason(exc)})"
             if base_note:
                 note += f" Base release: {base_note}."
+        if weekly_on and NOTES and not hold_thread_mentions and self.replies_left <= 0:
+            note += " Release notes: wait for the messages still to answer."
+        elif weekly_on and NOTES and not hold_thread_mentions:
+            try:
+                notes_note = self.notes_turn(self.state.setdefault("weekly", {}))
+            except Exception as exc:  # GitHub or the AI failed: try again next turn
+                self.state = dict(self.committed)
+                self.log(f"Notes step failed: {str(exc)[:300]}")
+                notes_note = f"skipped this turn ({journal_reason(exc)})"
+            if notes_note:
+                note += f" Release notes: {notes_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
         # page at most, and cannot page back. A full page may hide older ones
         # that the cursor now moves past: say so in the journal.

@@ -224,6 +224,13 @@ def set_auto_merge(gh: GitHub, node_id: str, on: bool) -> bool:
     return isinstance(res, dict) and not res.get("errors") and bool((res.get("data") or {}).get(field))
 
 
+def pr_merged(gh: GitHub, url: str) -> bool:
+    """Has the base PR at `url` merged?"""
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    pr = gh.get(f"{DRE_REPO}/pulls/{number}") if number.isdigit() else None
+    return bool(pr and pr.get("merged_at"))
+
+
 def pr_auto_merge(gh: GitHub, url: str, on: bool) -> bool:
     """Auto-merge on or off for the base PR at `url`. False if it can't be done."""
     number = url.rstrip("/").rsplit("/", 1)[-1]

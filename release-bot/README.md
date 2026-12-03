@@ -44,6 +44,18 @@ With `RELEASE_BOT_BASE=1` (and the weekly thread on), the bot also takes the ste
 
 - It watches **Release Testing** (`dfinity/ic`'s `release-testing.yml`) on the RC branch, at most every 10 minutes. Only the latest run counts, and only for the commit at the branch's tip.
 - When Release Testing fails, DRE may cut another RC the same day (`rc--2026-12-03_11-52` after `rc--2026-12-03_03-27`). The bot looks at every RC cut on the week's Thursday (feature builds aside) and follows the first, in cut order, that passed; with none passed yet, the latest. When it moves to another RC it says so in the thread, and checks feature-build requests against it too. If DRE already listed one of the day's RCs in `release-index.yaml`, it stays with that one.
+
+### Release notes on Friday (`RELEASE_BOT_NOTES=1`)
+
+The release controller drafts each version's release notes and opens a PR adding them (`chore(release): Elect version <commit> as <GuestOS|HostOS> candidate for rollout`). Merging that PR is what makes it submit the NNS proposal. From Friday at `RELEASE_BOT_NOTES_HOUR_UTC` (10:00) until Sunday 18:00 UTC, the bot merges those PRs for this week's versions (`notes.py`), at most every 10 minutes:
+
+- only PRs opened by the release controller (`sa-github-api`), for a version listed under this week's RC in `release-index.yaml` on main, that add that version's notes file and nothing else;
+- once every check on the PR has passed, squash-merged at the commit that was checked;
+- not while DRE holds the week (`hold_base` holds the notes too), and only if DRE's standing instructions allow it, asked right before each merge (a "no" is kept for an hour, a "yes" never is).
+
+The step has its own switch and works with `RELEASE_BOT_BASE=0` too. While it's due, the bot wakes for it between scheduled turns, like the base step.
+
+It says each merge in the weekly thread, and once for any notes PR it won't merge (a failing check, or more than the notes file).
 - **Red:** it says so in the weekly thread, once per failed attempt, and waits.
 - **Green:** with `GITHUB_TOKEN` (contents and pull-request write on `dfinity/dre`), it opens the PR adding the four-line entry and turns on auto-merge, then says so in the thread. The release controller takes it from there. Without a token it says base is ready, once, and DRE adds it.
 - It stops at Sunday 18:00 UTC, when Airflow computes the week's rollout, and does nothing if `rc_name` is already in the index.
@@ -94,6 +106,8 @@ Environment variables:
 | `RELEASE_BOT_HOOK_SECRET_FILE` | (none) | the Open Messaging webhook's signing secret; set, the bot listens for the webhook |
 | `RELEASE_BOT_HOOK_PORT` | `8080` | where the webhook listener listens |
 | `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |
+| `RELEASE_BOT_NOTES` | `0` | `1` merges this week's release notes PRs from Friday once their checks pass (needs `GITHUB_TOKEN`) |
+| `RELEASE_BOT_NOTES_HOUR_UTC` | `10` | the Friday hour (UTC) from which the notes PRs are merged |
 | `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |
