@@ -89,8 +89,10 @@ RELEASE_NOTES_REVIEWERS: dict[OsKind, list[Team]] = {
         Team("core-protocol", "@team-core-protocol", False),
         Team("node", "@node-team", False),
     ],
+    # No team blocks HostOS notes either: the reconciler opens the notes PR as
+    # soon as they're drafted, as for GuestOS.
     HOSTOS: [
-        Team("node", "@node-team", True),
+        Team("node", "@node-team", False),
     ],
 }
 
