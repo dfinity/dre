@@ -49,7 +49,7 @@ With `RELEASE_BOT_BASE=1` (and the weekly thread on), the bot also takes the ste
 
 ## Woken by Open Messaging (optional)
 
-With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HOOK_PORT` (8080) for Open Messaging's outgoing webhook on #eng-release (`hook.py`), so it answers within seconds instead of within a minute. A delivery must carry a valid `x-msg-signature` (HMAC-SHA256 over `"<x-msg-timestamp>.<body>"` with the hook's secret) and a timestamp within 5 minutes. It only wakes the loop: the body is never parsed, kept or logged, and the bot reads its mentions itself, so a request carries no authority. Early turns stay at least 75 s apart; a wake inside that gap is answered as soon as it ends. Polling every minute continues as a fallback.
+With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HOOK_PORT` (8080) for Open Messaging's outgoing webhook on #eng-release (`hook.py`), so it answers within seconds instead of within a minute. A delivery must carry a valid `x-msg-signature` (HMAC-SHA256 over `"<x-msg-timestamp>.<body>"` with the hook's secret) and a timestamp within 5 minutes. It only wakes the loop: the body is never parsed, kept or logged, and the bot reads its mentions itself, so a request carries no authority. A client gets 10 s for each read and for the whole body, and at most 16 connections are handled at once (more are closed unanswered), so a stalled one can't hold the listener. Early turns stay at least 75 s apart; a wake inside that gap is answered as soon as it ends. Polling every minute continues as a fallback.
 
 ## DRE's instructions
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import socket
 import tempfile
 import threading
 import time
@@ -46,6 +47,13 @@ class VerifyTest(unittest.TestCase):
         ahead = str(int(NOW_S + 400) * 1_000_000_000)
         self.assertFalse(hook.verify(SECRET, ahead, sign(self.BODY, ts=ahead), self.BODY, NOW_S))
 
+    def test_malformed_headers_fail_without_raising(self) -> None:
+        self.assertFalse(hook.verify(SECRET, NOW_NS, "v1=\u00e9", self.BODY, NOW_S))
+        self.assertFalse(hook.verify(SECRET, NOW_NS, "v1=" + "\u00e9" * 64, self.BODY, NOW_S))
+        self.assertFalse(hook.verify(SECRET, "9" * 400, sign(self.BODY, ts="9" * 400), self.BODY, NOW_S))
+        self.assertFalse(hook.verify(SECRET, " 1_796 ", sign(self.BODY), self.BODY, NOW_S))
+        self.assertIsNone(hook.ts_seconds("-5"))
+
     def test_timestamps_in_seconds_or_milliseconds_also_read(self) -> None:
         self.assertEqual(hook.ts_seconds(str(int(NOW_S))), NOW_S)
         self.assertEqual(hook.ts_seconds(str(int(NOW_S * 1000))), NOW_S)
@@ -59,6 +67,7 @@ class ServerTest(unittest.TestCase):
         self.wake = threading.Event()
         self.logs: list[str] = []
         self.server = hook.Hook(SECRET, self.wake, now=lambda: NOW_S, log=self.logs.append).serve(0, "127.0.0.1")
+        self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
@@ -91,9 +100,59 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.send(body=big, headers={"x-msg-timestamp": NOW_NS, "x-msg-signature": sign(big)}), 413)
         self.assertFalse(self.wake.is_set())
 
+    def test_malformed_signatures_get_401_over_http(self) -> None:
+        body = b"{}"
+        self.assertEqual(self.send(body=body, headers={"x-msg-timestamp": NOW_NS, "x-msg-signature": "v1=\u00e9"}), 401)
+        self.assertEqual(self.send(body=body, headers={"x-msg-timestamp": "9" * 400, "x-msg-signature": sign(body)}), 401)
+        self.assertFalse(self.wake.is_set())
+
     def test_the_hook_needs_a_secret(self) -> None:
         with self.assertRaises(ValueError):
             hook.Hook("", threading.Event())
+
+
+def raw(port: int, data: bytes, wait: float = 5) -> bytes:
+    """Send `data` on a fresh connection and return what comes back before it closes."""
+    with socket.create_connection(("127.0.0.1", port), timeout=wait) as s:
+        s.sendall(data)
+        out = b""
+        try:
+            while chunk := s.recv(4096):
+                out += chunk
+        except ConnectionResetError:
+            pass
+        return out
+
+
+class SlowClientTest(unittest.TestCase):
+    """A stalled or slow client can't hold the listener."""
+
+    def serve(self, limit: int = hook.MAX_CONNECTIONS) -> int:
+        patcher = mock.patch.object(hook, "READ_TIMEOUT_S", 0.5)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.wake = threading.Event()
+        server = hook.Hook(SECRET, self.wake, now=lambda: NOW_S, log=lambda _m: None).serve(0, "127.0.0.1", limit)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return int(server.server_address[1])
+
+    def test_a_body_that_never_arrives_times_out(self) -> None:
+        port = self.serve()
+        started = time.monotonic()
+        out = raw(port, b"POST /hook HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
+        self.assertTrue(out.startswith(b"HTTP/1.0 408"), out[:40])
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertFalse(self.wake.is_set())
+
+    def test_connections_over_the_limit_are_closed(self) -> None:
+        port = self.serve(limit=1)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as held:
+            held.sendall(b"POST /hook HTTP/1.1\r\n")  # holds the one slot, unfinished
+            time.sleep(0.1)
+            self.assertEqual(raw(port, b"GET /hook HTTP/1.1\r\n\r\n"), b"")  # closed, no answer
+        time.sleep(0.8)  # the held connection times out and frees its slot
+        self.assertTrue(raw(port, b"GET /hook HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.0 405"))
 
 
 class LoopWakeTest(unittest.TestCase):
@@ -142,6 +201,20 @@ class LoopWakeTest(unittest.TestCase):
         self.assertTrue(bot.pause(5))
         self.assertLess(time.monotonic() - started, 2)
         self.assertFalse(bot.pause(0.01))  # cleared after use
+
+    def test_a_delivery_right_after_the_check_is_kept(self) -> None:
+        class LateEvent(threading.Event):
+            def is_set(self) -> bool:
+                seen = super().is_set()
+                if not seen:
+                    self.set()  # a delivery lands just after the check
+                return seen
+
+        bot = Bot(call=FakeCanisters({}), state_file=self.dir / "state.json")
+        bot.wake = LateEvent()
+        bot.sleep = lambda _s: None
+        self.assertFalse(bot.pause(1))
+        self.assertTrue(bot.pause(1))  # still pending, not cleared away
 
 
 if __name__ == "__main__":

@@ -1098,10 +1098,13 @@ class Bot:
         """Wait up to `seconds`. True when the webhook woke the bot in the meantime."""
         if self.sleep is not None:
             self.sleep(seconds)
+            woke = self.wake.is_set()
         else:
-            self.wake.wait(seconds)
-        woke = self.wake.is_set()
-        self.wake.clear()
+            woke = self.wake.wait(seconds)
+        if woke:
+            # Cleared only when seen set, and before the look that follows: a
+            # delivery arriving from here on stays pending for the next wait.
+            self.wake.clear()
         return woke
 
     def run(self, once: bool = False) -> None:
