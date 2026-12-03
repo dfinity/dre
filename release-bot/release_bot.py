@@ -23,6 +23,7 @@ import argparse
 import datetime as dt
 import getpass
 import json
+import math
 import os
 import re
 import subprocess
@@ -92,10 +93,14 @@ MIN_INTERVAL_S = 60
 # Between turns the bot looks for news (read-only queries, no journal rows)
 # every POLL_S seconds, and takes a turn early when someone is waiting for it.
 POLL_S = max(int(os.environ.get("RELEASE_BOT_POLL_S", "60")), 15)
-# Open Agents allows 120 journal writes an hour. A turn takes two (the run and
-# its row) plus a heartbeat on scheduled turns: early turns at most every 75 s
-# stay under the limit.
+# Early turns are at least this far apart, from any other turn.
 MIN_TURN_GAP_S = 75
+# Open Agents allows 120 journal writes an hour per agent. A turn takes two
+# (the run and its row), three with the heartbeat of a scheduled turn. Early
+# turns get what an hour of scheduled turns leaves.
+JOURNAL_WRITES_PER_HOUR = 120
+EARLY_TURN_WRITES = 2
+SCHEDULED_TURN_WRITES = 3
 NOT_LINKED_SLEEP_S = 300
 # Open Messaging caps a listMentions page at 50.
 MENTIONS_PAGE = 50
@@ -581,6 +586,8 @@ class Bot:
         """
         if not REPLY:
             return False
+        if not self.messaging_access().get("role"):
+            return False  # no role: a turn couldn't read or answer anything either
         _, fresh = self.fetch_mentions()
         if any(r.get("channelId") == RELEASE_CHANNEL and is_person(r.get("author", "")) for r in fresh):
             return True
@@ -742,17 +749,30 @@ class Bot:
 
         Between turns, every POLL_S seconds, `has_news` looks for a mention or a
         thread reply to answer (queries only). Early turns are at least
-        MIN_TURN_GAP_S apart, and none are taken while backing off from failures.
+        MIN_TURN_GAP_S after any other turn, fit in the hour's journal budget
+        with room left for the next scheduled turn, and none are taken while
+        backing off from failures.
         """
         self.load_state()
         failures = 0
         next_turn = self.clock()  # the first turn is now
         last_turn: float | None = None
+        interval = DEFAULT_INTERVAL_S  # the spec's, as of the last scheduled turn
+        early_turns: list[float] = []  # when the last hour's early turns ended
+
+        def budget_allows_early(now: float) -> bool:
+            early_turns[:] = [t for t in early_turns if now - t < 3600]
+            scheduled_writes = math.ceil(3600 / interval) * SCHEDULED_TURN_WRITES
+            early_writes = (len(early_turns) + 1) * EARLY_TURN_WRITES
+            return scheduled_writes + early_writes <= JOURNAL_WRITES_PER_HOUR
+
         while True:
             now = self.clock()
             scheduled = now >= next_turn
             early = False
-            if not scheduled and failures == 0 and (last_turn is None or now - last_turn >= MIN_TURN_GAP_S):
+            if (not scheduled and failures == 0
+                    and (last_turn is None or now - last_turn >= MIN_TURN_GAP_S)
+                    and budget_allows_early(now)):
                 try:
                     early = self.has_news()
                 except Exception as exc:  # reads only: the scheduled turn still comes
@@ -774,8 +794,10 @@ class Bot:
                 # Measured from when the attempt ended: slow calls don't eat the wait.
                 after = self.clock()
                 last_turn = after
+                if not scheduled:
+                    early_turns.append(after)  # counted even if it failed early: an upper bound
                 if backoff is not None:
-                    next_turn = after + backoff if scheduled else min(next_turn, after + backoff)
+                    next_turn = after + backoff  # after any failed turn, the full wait
                 elif scheduled:
                     next_turn = after + interval
                 if once:

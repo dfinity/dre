@@ -498,6 +498,48 @@ class PollTest(unittest.TestCase):
         # The early turn at 600 s says the next run is still at 3600 s: 3000 s away.
         self.assertEqual(ends[1], f"(opt ({1_000 + 3000 * 1_000_000_000} : int))")
 
+    def test_scheduled_turns_count_in_the_journal_budget(self) -> None:
+        clock = FakeClock()
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"},
+                               check_in={"ok": True, "spec": [{"schedule": "every 130s", "paused": False}]})
+        fake = FakeCanisters(answers)
+        bot = Bot(call=fake, clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json")
+        bot.has_news = lambda: True  # type: ignore[method-assign]
+        self.run_until(bot, clock, 3 * 3600)
+        writes = sum(fake.methods().count(m) for m in ("agentBeginTurn", "journalAppend", "agentHeartbeat"))
+        self.assertLessEqual(writes / 3, 120)  # per hour, scheduled and early together
+
+    def test_a_failed_early_turn_waits_the_full_backoff(self) -> None:
+        clock = FakeClock()
+        attempts: list[float] = []
+
+        def check_in(_args: str) -> Any:
+            attempts.append(clock.t)
+            if clock.t >= 200:
+                raise CallError("agentCheckIn failed: network")
+            return {"ok": True, "spec": [{"schedule": "every 250s", "paused": False}]}
+
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        answers[(OPEN_AGENTS, "agentCheckIn")] = check_in
+        bot = Bot(call=FakeCanisters(answers), clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json")
+        bot.has_news = lambda: clock.t >= 240  # type: ignore[method-assign]
+        self.run_until(bot, clock, 400)
+        failed = [t for t in attempts if t >= 200]
+        # The early turn at 240 s fails; the scheduled one due at 250 s waits the 60 s backoff.
+        self.assertEqual(failed[:2], [240, 300])
+
+    def test_no_role_means_no_polling_reads(self) -> None:
+        clock = FakeClock()
+        fake = FakeCanisters(loop_answers({"memberId": [EXPECTED_MEMBER], "role": ""},
+                                          mentions=[person_mention(1)]))
+        bot = Bot(call=fake, clock=clock.now, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json")
+        self.run_until(bot, clock, 1800)
+        self.assertEqual(fake.methods().count("agentBeginTurn"), 1)  # no early turns it couldn't use
+        self.assertNotIn("listMentions", fake.methods())
+
     def test_quiet_means_no_early_turn(self) -> None:
         clock = FakeClock()
         fake = FakeCanisters(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}))
