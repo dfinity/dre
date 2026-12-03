@@ -473,6 +473,23 @@ class BotBaseTest(unittest.TestCase):
         self.assertIn("Instructions: M-999 hold_base.", row)
         self.assertNotIn("unjournaled", json.loads((self.dir / "state.json").read_text()))
 
+    def test_a_long_backlog_is_journaled_twenty_at_a_time(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["unjournaled"] = [f"M-{i} hold_base" for i in range(25)]
+        (self.dir / "state.json").write_text(json.dumps(state))
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(conclusion="failure")))
+        bot.iteration()
+        row = [a for _, m, a in fake.calls if m == "journalAppend"][0]
+        self.assertIn("M-0 hold_base", row)
+        self.assertIn("M-19 hold_base", row)
+        self.assertNotIn("M-20 hold_base", row)
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["unjournaled"],
+                         [f"M-{i} hold_base" for i in range(20, 25)])
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 11, 20, tzinfo=UTC), gh_for(run(conclusion="failure")))
+        bot2.iteration()
+        self.assertIn("M-24 hold_base", [a for _, m, a in fake2.calls if m == "journalAppend"][0])
+        self.assertNotIn("unjournaled", json.loads((self.dir / "state.json").read_text()))
+
     def test_status_from_a_top_level_mention(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = [person_mention(7, author=OPERATOR, createdAt=5_000)]
         self.ai = ai({"action": "status"})

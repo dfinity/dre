@@ -1051,9 +1051,10 @@ class Bot:
             # Who asked for which action, by member id, until a row records it:
             # kept on disk with each instruction's effect, so a failed turn or a
             # refused row still gets it journaled next time. Never the message text.
-            unjournaled = list(self.state.get("unjournaled") or [])
+            # At most 20 a row; the rest wait for the next row.
+            unjournaled = list(self.state.get("unjournaled") or [])[:20]
             if unjournaled:
-                note += f" Instructions: {', '.join(unjournaled[:20])}."
+                note += f" Instructions: {', '.join(unjournaled)}."
             try:
                 appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
                 if not appended.get("ok"):
