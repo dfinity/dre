@@ -401,6 +401,7 @@ class BotBaseTest(unittest.TestCase):
         self.assertIn("opened https://github.com/dfinity/dre/pull/2300", note)
         self.assertIn("I opened https://github.com/dfinity/dre/pull/2300", self.posts(fake)[0])
         self.assertEqual(self.base()["pr"], "https://github.com/dfinity/dre/pull/2300")
+        self.assertIs(self.base()["autoMerge"], True)  # what facts may say about it merging by itself
         bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 12, 0, tzinfo=UTC), gh)
         bot2.turn()
         self.assertEqual(self.posts(fake2), [])
@@ -569,7 +570,22 @@ class BotBaseTest(unittest.TestCase):
         status = [p for p in self.posts(fake) if "Release Testing: red" in p]
         self.assertEqual(len(status), 1)
         self.assertIn(RC, status[0])
-        self.assertIn("added to release-index.yaml automatically once Release Testing is green", status[0])
+        # No token: the bot can't open the PR, so it doesn't promise to.
+        self.assertIn("DRE adds it once Release Testing is green (I have no GitHub token to open the PR)", status[0])
+        self.assertIn("then DRE adds base to release-index.yaml", status[0])
+
+    def test_next_steps_promise_only_what_the_bot_will_do(self) -> None:
+        w = {"week": "2026-12-03", "root": "MSG-Q", "rc": RC,
+             "base": {"testing": {"state": "green", "sha": TIP, "run": 1, "url": "u"}}}
+        thu = dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC)
+        bot, _ = self.bot(thu, gh_for(run(), token="t"))
+        self.assertIn("I add base to release-index.yaml at my next check", bot.next_steps(w))
+        with mock.patch.object(release_bot, "BASE", False):
+            self.assertIn("DRE adds base to release-index.yaml (my automatic base step is switched off)",
+                          bot.next_steps(w))
+        late, _ = self.bot(dt.datetime(2026, 12, 6, 18, 0, tzinfo=UTC), gh_for(run(), token="t"))
+        self.assertIn("Sunday's 18:00 UTC cutoff passed", late.next_steps(w))
+        self.assertNotIn("I add base", late.next_steps(w))
 
     def test_status_then_hold_in_one_turn_opens_nothing(self) -> None:
         mention = {"author": OPERATOR, "replyTo": "MSG-Q", "mentions": [EXPECTED_MEMBER]}
@@ -745,6 +761,8 @@ class BotBaseTest(unittest.TestCase):
         bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
         bot.turn()
         self.assertIn("couldn't turn on its auto-merge: DRE please merge it", self.posts(fake)[0])
+        self.assertIs(self.base()["autoMerge"], False)
+        self.assertIn("I couldn't turn its auto-merge on, so DRE has to merge it", bot.facts(bot.state["weekly"]))
 
     def test_news_when_base_is_due(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = []

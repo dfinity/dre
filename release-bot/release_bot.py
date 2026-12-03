@@ -800,6 +800,7 @@ class Bot:
             return f"{pr.url} was closed; base left to DRE"
         resumed = bool(b.pop("prPaused", False))
         b["pr"] = pr.url
+        b["autoMerge"] = pr.auto_merge  # what facts may claim about it merging by itself
         save()  # before announcing: the PR is what must not be opened twice
         if not pr.auto_merge:
             say_once("saidNoAutoMerge", f"{pr.url}@{t['sha']}",
@@ -966,13 +967,18 @@ class Bot:
         if b.get("pr") and b.get("prMerged"):
             lines.append(f"Base: in release-index.yaml ({b['pr']}, merged).")
         elif b.get("pr"):
-            lines.append(f"Base: PR opened, {b['pr']}; it merges once CI passes.")
+            lines.append(f"Base: PR opened, {b['pr']}, not merged yet; {self.base_pr_merging(b)}.")
         elif b.get("listed"):
             lines.append("Base: already in release-index.yaml.")
         elif b.get("held"):
             lines.append("Base: held by DRE until they say to resume.")
-        else:
+        elif not self.base_window_open(w):
+            lines.append("Base: not in release-index.yaml, and Sunday's 18:00 UTC cutoff has passed.")
+        elif self.auto_base():
             lines.append("Base: added to release-index.yaml automatically once Release Testing is green.")
+        else:
+            lines.append(f"Base: not in release-index.yaml yet; DRE adds it once Release Testing is green "
+                         f"({self.why_no_auto_base()}).")
         merged_notes = (w.get("notes") or {}).get("merged") or []
         if NOTES:
             lines.append(f"Release notes PRs: merged automatically from Friday {NOTES_HOUR_UTC:02d}:00 UTC once "
@@ -1004,16 +1010,45 @@ class Bot:
             return "nothing from me until DRE says to resume: the week's base and release notes are on hold."
         if b.get("listed") or b.get("prMerged"):
             if merged_notes:
-                return f"the release controller submits the proposals for the notes I merged; {after}."
+                # Some merged, not necessarily all: the rest still follow the usual path.
+                return (f"the release controller submits the proposals for the notes merged so far "
+                        f"({', '.join(merged_notes)}); for this week's other notes PRs, {proposals}; {after}.")
             return ("the release controller drafts the release notes and opens a PR for each "
                     f"(GuestOS for every version, HostOS for base); {proposals}; {after}.")
         if b.get("pr"):
-            return (f"the base PR merges once CI passes; then the release controller opens the release "
-                    f"notes PRs, and {proposals}; {after}.")
+            return (f"the base PR {b['pr']} has to merge ({self.base_pr_merging(b)}); then the release "
+                    f"controller opens the release notes PRs, and {proposals}; {after}.")
+        if not self.base_window_open(w):
+            return (f"nothing from me on base: Sunday's 18:00 UTC cutoff passed without base for {rc} in "
+                    "release-index.yaml, so whether it still goes in is DRE's call.")
+        if self.auto_base():
+            adds = "I add base to release-index.yaml"
+        else:
+            adds = f"DRE adds base to release-index.yaml ({self.why_no_auto_base()})"
         if t.get("state") == "green":
-            return f"add base for {rc} to release-index.yaml at my next check; then the release notes and proposals."
-        return (f"wait for Release Testing to pass on {rc}, then add base to release-index.yaml; "
-                "then the release notes and proposals.")
+            when = " at my next check" if self.auto_base() else ""
+            return f"Release Testing is green on {rc}: {adds}{when}; then the release notes and proposals."
+        return f"wait for Release Testing to pass on {rc}; then {adds}; then the release notes and proposals."
+
+    def auto_base(self) -> bool:
+        """Does the bot add base itself (step on, and a token to open the PR)?"""
+        return BASE and bool(self.github.token)
+
+    def why_no_auto_base(self) -> str:
+        if not BASE:
+            return "my automatic base step is switched off"
+        return "I have no GitHub token to open the PR"
+
+    @staticmethod
+    def base_pr_merging(b: dict[str, Any]) -> str:
+        """What's known about the open base PR merging, never more."""
+        if b.get("prPaused"):
+            return "its auto-merge is off while DRE holds base"
+        if b.get("autoMerge") is True:
+            return "GitHub's auto-merge is on, so it merges by itself once CI passes"
+        if b.get("autoMerge") is False:
+            return "I couldn't turn its auto-merge on, so DRE has to merge it"
+        return "merge not confirmed yet"
 
     def instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
         """Act on a DRE operator's message. Returns the answer. Changes `w` and the rules in place.
@@ -1051,6 +1086,14 @@ class Bot:
     def apply_instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
         rules = list(self.state.get("rules") or [])
         self.refresh_base_pr(w)
+        # Fresh facts before the AI words its answer. Reads only: anything the look
+        # leads to (base, a re-cut announcement) happens after every instruction.
+        pre = w.get("base") or {}
+        if BASE and self.base_window_open(w) and not (pre.get("pr") or pre.get("listed")):
+            try:
+                self.look_at_testing(w)
+            except weekly.GitHubError as exc:
+                self.log(f"Release Testing not checked: {str(exc)[:200]}")
         try:
             choice = think.parse_instruction(self.think(
                 think.instruction_prompt(str(m.get("text", "")), self.facts(w), rules)))
@@ -1066,8 +1109,6 @@ class Bot:
         if action in ("hold_base", "resume_base", "register_base") and not rc:
             return "There's no release candidate for this week yet, so there's no base to act on."
         if action == "status":
-            if BASE and self.base_window_open(w) and not (b.get("pr") or b.get("listed")):
-                self.look_at_testing(w)  # reads only: anything it leads to happens after every instruction
             return choice.get("reply") or self.facts(w).replace("\n", " ")
         if action == "hold_base":
             b["held"] = True

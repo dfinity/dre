@@ -372,6 +372,8 @@ class BotNotesTest(unittest.TestCase):
         self.assertTrue(state["base"]["prMerged"])
 
     def test_status_without_a_reply_falls_back_to_the_facts(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False,
+                          "base": {"pr": "https://github.com/dfinity/dre/pull/2300", "autoMerge": True}})
         self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
                         "text": "@Release Agent status", "mentions": [EXPECTED_MEMBER]}]
         self.ai = ai({"action": "status"})
@@ -380,8 +382,33 @@ class BotNotesTest(unittest.TestCase):
         bot, fake = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), gh)
         bot.turn()
         post = self.posts(fake)[0]
-        self.assertIn("Base: PR opened, https://github.com/dfinity/dre/pull/2300; it merges once CI passes.", post)
-        self.assertIn("Next: the base PR merges once CI passes", post)
+        self.assertIn("Base: PR opened, https://github.com/dfinity/dre/pull/2300, not merged yet; GitHub's "
+                      "auto-merge is on, so it merges by itself once CI passes.", post)
+        self.assertIn("Next: the base PR https://github.com/dfinity/dre/pull/2300 has to merge", post)
+
+    def test_without_a_known_auto_merge_the_base_pr_isnt_promised_to_merge(self) -> None:
+        gh = self.gh()
+        bot, _ = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), gh)
+        facts = bot.facts(bot.state["weekly"])  # the state from before autoMerge was recorded
+        self.assertIn("not merged yet; merge not confirmed yet.", facts)
+        self.assertNotIn("merges by itself", facts)
+
+    def test_the_ai_words_status_from_a_fresh_look(self) -> None:
+        self.write_state({"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "answered": [], "closed": False})
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent status", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "status", "reply": "Testing is green."})
+        bot, _ = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), self.gh())
+        bot.turn()
+        self.assertIn("Release Testing: green on", self.thoughts[0])  # not "not checked yet"
+
+    def test_some_notes_merged_keeps_the_rest_in_next_steps(self) -> None:
+        bot, _ = self.bot(FRI_10, self.gh())
+        w = {"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "base": {"listed": True},
+             "notes": {"merged": ["https://github.com/dfinity/dre/pull/2301"]}}
+        steps = bot.next_steps(w)
+        self.assertIn("notes merged so far (https://github.com/dfinity/dre/pull/2301)", steps)
+        self.assertIn("for this week's other notes PRs, from Friday 10:00 UTC I merge them", steps)
 
 
 if __name__ == "__main__":
