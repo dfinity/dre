@@ -981,9 +981,15 @@ class Bot:
                          f"({self.why_no_auto_base()}).")
         merged_notes = (w.get("notes") or {}).get("merged") or []
         if NOTES:
-            lines.append(f"Release notes PRs: merged automatically from Friday {NOTES_HOUR_UTC:02d}:00 UTC once "
-                         "their checks pass, which submits the proposals"
-                         + (f"; merged so far: {', '.join(merged_notes)}." if merged_notes else "."))
+            if not self.github.token:
+                notes_line = "Release notes PRs: DRE merges them (I have no GitHub token to merge them)"
+            elif self.base_window_open(w):
+                notes_line = (f"Release notes PRs: merged automatically from Friday {NOTES_HOUR_UTC:02d}:00 UTC "
+                              "once their checks pass, which submits the proposals")
+            else:
+                notes_line = ("Release notes PRs: no longer merged automatically (Sunday's 18:00 UTC cutoff "
+                              "has passed); DRE merges any still open")
+            lines.append(notes_line + (f"; merged so far: {', '.join(merged_notes)}." if merged_notes else "."))
         lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
@@ -997,9 +1003,13 @@ class Bot:
         t = b.get("testing") or {}
         rc = w.get("rc") or ""
         merged_notes = (w.get("notes") or {}).get("merged") or []
-        if NOTES and self.github.token:
+        if NOTES and self.github.token and self.base_window_open(w):
             proposals = (f"from Friday {NOTES_HOUR_UTC:02d}:00 UTC I merge them once their checks pass, "
                          "which makes the release controller submit the proposals")
+        elif NOTES and self.github.token:
+            # notes_turn merges nothing after Sunday's cutoff.
+            proposals = ("DRE merges them (Sunday's 18:00 UTC cutoff for my merges has passed), which makes "
+                         "the release controller submit the proposals")
         else:
             proposals = "DRE merges them, which makes the release controller submit the proposals"
         after = ("then trusted neurons vote on the proposals, and on Sunday at 18:00 UTC the rollout plan "

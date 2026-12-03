@@ -410,6 +410,16 @@ class BotNotesTest(unittest.TestCase):
         self.assertIn("notes merged so far (https://github.com/dfinity/dre/pull/2301)", steps)
         self.assertIn("for this week's other notes PRs, from Friday 10:00 UTC I merge them", steps)
 
+    def test_after_sundays_cutoff_notes_are_left_to_dre(self) -> None:
+        bot, _ = self.bot(dt.datetime(2026, 12, 6, 18, 0, tzinfo=UTC), self.gh())
+        w = {"week": "2026-12-03", "root": "MSG-Q", "rc": RC, "base": {"listed": True}}
+        steps, facts = bot.next_steps(w), bot.facts(w)
+        self.assertIn("DRE merges them (Sunday's 18:00 UTC cutoff for my merges has passed)", steps)
+        self.assertNotIn("I merge them", steps)
+        self.assertIn("no longer merged automatically (Sunday's 18:00 UTC cutoff has passed)", facts)
+        before, _ = self.bot(dt.datetime(2026, 12, 3, 17, 0, tzinfo=UTC), self.gh())
+        self.assertIn("from Friday 10:00 UTC I merge them", before.next_steps(w))  # the promise before the window
+
 
 if __name__ == "__main__":
     unittest.main()
