@@ -445,11 +445,33 @@ class BotBaseTest(unittest.TestCase):
         self.ai = ai({"action": "hold_base"})
         with mock.patch.object(release_bot, "OPERATORS", frozenset({"*"})):
             bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(), token="t"))
-            note = bot.turn()
+            bot.iteration()
         self.assertEqual(len(self.thoughts), 1)  # the person; never the agent
         self.assertIn("Holding base", self.posts(fake)[0])
-        self.assertIn("Instructions: M-999 hold_base.", note)
-        self.assertNotIn("hold base", note)  # ids and actions only, never the text
+        row = [a for _, m, a in fake.calls if m == "journalAppend"][0]
+        self.assertIn("Instructions: M-999 hold_base.", row)
+        self.assertNotIn("hold base", row)  # ids and actions only, never the text
+        self.assertNotIn("unjournaled", json.loads((self.dir / "state.json").read_text()))
+
+    def test_who_asked_survives_a_refused_journal_row(self) -> None:
+        self.thread = [{"id": "MSG-1", "author": "M-999", "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent hold base", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "hold_base"})
+        self.answers[(OPEN_AGENTS, "journalAppend")] = {"ok": False, "message": "too many writes"}
+        with mock.patch.object(release_bot, "OPERATORS", frozenset({"*"})):
+            bot, _ = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(), token="t"))
+            with self.assertRaises(release_bot.CallError):
+                bot.iteration()
+            saved = json.loads((self.dir / "state.json").read_text())
+            self.assertEqual(saved["unjournaled"], ["M-999 hold_base"])  # kept with the hold
+            self.assertTrue(saved["weekly"]["base"]["held"])
+            self.answers[(OPEN_AGENTS, "journalAppend")] = {"ok": True}
+            bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 11, 5, tzinfo=UTC), gh_for(run(), token="t"))
+            bot2.iteration()
+        self.assertEqual(len(self.thoughts), 1)  # not asked again: the answer was saved
+        row = [a for _, m, a in fake2.calls if m == "journalAppend"][0]
+        self.assertIn("Instructions: M-999 hold_base.", row)
+        self.assertNotIn("unjournaled", json.loads((self.dir / "state.json").read_text()))
 
     def test_status_from_a_top_level_mention(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = [person_mention(7, author=OPERATOR, createdAt=5_000)]

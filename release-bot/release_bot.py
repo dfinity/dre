@@ -261,8 +261,6 @@ class Bot:
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)
     # Seconds for scheduling turns; only differences matter.
     clock: Callable[[], float] = time.monotonic
-    # This turn's instructions, as "<member id> <action>", for the journal.
-    instructed: list[str] = field(default_factory=list)
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -856,7 +854,9 @@ class Bot:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
             return THINK_FAILED_TEXT
         action = choice["action"]
-        self.instructed.append(f"{m.get('author', '?')} {action}")
+        # Who asked for what, kept with the effect (instruction() saves both)
+        # until a journal row records it: see iteration().
+        self.state["unjournaled"] = [*(self.state.get("unjournaled") or []), f"{m.get('author', '?')} {action}"]
         rc = w.get("rc") or ""
         b: dict[str, Any] = dict(w.get("base") or {})
         if action in ("hold_base", "resume_base", "register_base") and not rc:
@@ -926,7 +926,6 @@ class Bot:
         if not acc.get("role"):
             return "dry-run: no Open Messaging role yet, so nothing was read."
         self.replies_left = MAX_REPLIES_PER_TURN
-        self.instructed = []
         weekly_on = THREAD and REPLY
         weekly_note = ""
         # If the weekly step fails, which thread it owns may be unknown: hold
@@ -996,9 +995,6 @@ class Bot:
         note += "." if REPLY else ". Replies are off; nothing was posted."
         if weekly_note:
             note += f" Weekly thread: {weekly_note}."
-        if self.instructed:
-            # Who asked for what, by member id: the message text never goes in the journal.
-            note += f" Instructions: {', '.join(self.instructed[:10])}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:
@@ -1052,6 +1048,12 @@ class Bot:
                 self.log(f"Turn failed: {str(exc)[:300]}")
                 note = f"turn failed: {journal_reason(exc)}"
                 kind = "error"
+            # Who asked for which action, by member id, until a row records it:
+            # kept on disk with each instruction's effect, so a failed turn or a
+            # refused row still gets it journaled next time. Never the message text.
+            unjournaled = list(self.state.get("unjournaled") or [])
+            if unjournaled:
+                note += f" Instructions: {', '.join(unjournaled[:20])}."
             try:
                 appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
                 if not appended.get("ok"):
@@ -1059,6 +1061,12 @@ class Bot:
             except Exception:
                 self.state = dict(self.committed)
                 raise
+            if unjournaled:
+                rest = list(self.state.get("unjournaled") or [])[len(unjournaled):]
+                if rest:
+                    self.state["unjournaled"] = rest
+                else:
+                    self.state.pop("unjournaled", None)
             self.save_state()
             if heartbeat:
                 beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
