@@ -102,7 +102,7 @@ def parse_instruction(text: str) -> dict[str, Any]:
     """The chosen action, checked. Anything malformed becomes "none" with no reply."""
     data = json_object(text) or {}
     action = data.get("action")
-    if action not in ACTIONS:
+    if not isinstance(action, str) or action not in ACTIONS:
         return {"action": "none", "reply": ""}
     out: dict[str, Any] = {"action": action}
     if action == "add_rule":

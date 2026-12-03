@@ -123,8 +123,8 @@ class ReleaseTest(unittest.TestCase):
 
     def test_open_base_pr(self) -> None:
         gh = gh_for(run(), token="t")
-        url = release.open_base_pr(gh, RC, TIP, "https://ci/run")
-        self.assertEqual(url, "https://github.com/dfinity/dre/pull/2300")
+        pr = release.open_base_pr(gh, RC, TIP, "https://ci/run")
+        self.assertEqual(pr, release.BasePR("opened", "https://github.com/dfinity/dre/pull/2300"))
         methods = [(m, p) for m, p, _ in gh.sent]
         self.assertEqual(methods, [("POST", "repos/dfinity/dre/git/refs"),
                                    ("PUT", "repos/dfinity/dre/contents/release-index.yaml"),
@@ -134,25 +134,52 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(put["content"]).decode(), release.with_base(INDEX, RC, TIP))
         self.assertIn("SQUASH", gh.sent[3][2]["query"])
 
-    def test_open_base_pr_is_safe_to_repeat(self) -> None:
-        existing = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299"}])
-        self.assertEqual(release.open_base_pr(existing, RC, TIP, ""), "https://github.com/dfinity/dre/pull/2299")
-        self.assertEqual(existing.sent, [])
+    def test_a_merged_or_listed_base_is_done(self) -> None:
+        merged = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299",
+                                                   "state": "closed", "merged_at": "2026-12-03T12:00:00Z"}])
+        self.assertEqual(release.open_base_pr(merged, RC, TIP, "").state, "merged")
+        self.assertEqual(merged.sent, [])
         listed = gh_for(run(), token="t", index=release.with_base(INDEX, RC, TIP))
-        self.assertEqual(release.open_base_pr(listed, RC, TIP, ""), "")
+        self.assertEqual(release.open_base_pr(listed, RC, TIP, ""), release.BasePR("listed"))
         self.assertEqual(listed.sent, [])
 
-    def test_a_branch_left_by_an_earlier_try_is_reused(self) -> None:
+    def test_a_pr_closed_without_merging_is_left_alone(self) -> None:
+        gh = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299",
+                                               "state": "closed", "merged_at": None}])
+        self.assertEqual(release.open_base_pr(gh, RC, TIP, "").state, "closed")
+        self.assertEqual(gh.sent, [])
+
+    def test_an_open_pr_is_brought_up_to_the_tested_commit(self) -> None:
+        gh = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299",
+                                               "state": "open", "number": 2299}])
+        gh.responses[INDEX_BRANCH] = contents(release.with_base(INDEX, RC, OLD))  # an earlier try's commit
+        gh.write_answers[("PATCH", "repos/dfinity/dre/pulls/2299")] = {}
+        pr = release.open_base_pr(gh, RC, TIP, "https://ci/run")
+        self.assertEqual(pr, release.BasePR("open", "https://github.com/dfinity/dre/pull/2299"))
+        put = [b for m, _, b in gh.sent if m == "PUT"][0]
+        self.assertEqual(base64.b64decode(put["content"]).decode(), release.with_base(INDEX, RC, TIP))
+        patch = [b for m, _, b in gh.sent if m == "PATCH"][0]
+        self.assertIn(TIP, patch["body"])
+
+    def test_a_branch_left_by_an_earlier_try_gets_the_tested_commit(self) -> None:
         gh = gh_for(run(), token="t")
         gh.write_answers[("POST", "repos/dfinity/dre/git/refs")] = weekly.GitHubError("exists", 422)
-        gh.responses[INDEX_BRANCH] = contents(release.with_base(INDEX, RC, TIP))  # the edit is there already
-        self.assertEqual(release.open_base_pr(gh, RC, TIP, ""), "https://github.com/dfinity/dre/pull/2300")
+        gh.responses[INDEX_BRANCH] = contents(release.with_base(INDEX, RC, OLD))  # written, then a crash
+        self.assertEqual(release.open_base_pr(gh, RC, TIP, "").state, "opened")
+        put = [b for m, _, b in gh.sent if m == "PUT"][0]
+        self.assertEqual(base64.b64decode(put["content"]).decode(), release.with_base(INDEX, RC, TIP))
+
+    def test_a_branch_already_right_is_not_rewritten(self) -> None:
+        gh = gh_for(run(), token="t")
+        gh.write_answers[("POST", "repos/dfinity/dre/git/refs")] = weekly.GitHubError("exists", 422)
+        gh.responses[INDEX_BRANCH] = contents(release.with_base(INDEX, RC, TIP))
+        self.assertEqual(release.open_base_pr(gh, RC, TIP, "").state, "opened")
         self.assertNotIn("PUT", [m for m, _, _ in gh.sent])
 
     def test_auto_merge_failing_keeps_the_pr(self) -> None:
         gh = gh_for(run(), token="t")
         gh.write_answers[("POST", "graphql")] = weekly.GitHubError("no", 403)
-        self.assertEqual(release.open_base_pr(gh, RC, TIP, ""), "https://github.com/dfinity/dre/pull/2300")
+        self.assertEqual(release.open_base_pr(gh, RC, TIP, "").state, "opened")
 
 
 class ThinkTest(unittest.TestCase):
@@ -165,6 +192,8 @@ class ThinkTest(unittest.TestCase):
         self.assertEqual(think.parse_instruction('Sure! {"action": "hold_base"} done'), {"action": "hold_base"})
         self.assertEqual(think.parse_instruction('{"action": "merge_everything"}'), {"action": "none", "reply": ""})
         self.assertEqual(think.parse_instruction("no json"), {"action": "none", "reply": ""})
+        self.assertEqual(think.parse_instruction('{"action": []}'), {"action": "none", "reply": ""})
+        self.assertEqual(think.parse_instruction('{"action": {}}'), {"action": "none", "reply": ""})
         rule = think.parse_instruction('{"action": "add_rule", "rule": "  wait for @Bas\\nbefore base  "}')
         self.assertEqual(rule, {"action": "add_rule", "rule": "wait for Bas before base"})
         self.assertEqual(think.parse_instruction('{"action": "add_rule", "rule": " "}')["action"], "none")
@@ -387,6 +416,130 @@ class BotBaseTest(unittest.TestCase):
         self.assertEqual(len(status), 1)
         self.assertIn(RC, status[0])
         self.assertIn("added to release-index.yaml automatically once Release Testing is green", status[0])
+
+    def test_status_then_hold_in_one_turn_opens_nothing(self) -> None:
+        mention = {"author": OPERATOR, "replyTo": "MSG-Q", "mentions": [EXPECTED_MEMBER]}
+        self.thread = [{"id": "MSG-1", "createdAt": 2, "text": "@Release Agent status"} | mention,
+                       {"id": "MSG-2", "createdAt": 3, "text": "@Release Agent hold base"} | mention]
+        answers = iter([ai({"action": "status"}), ai({"action": "hold_base"})])
+        self.ai = lambda _a: next(answers)
+        gh = gh_for(run(), token="t")
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertEqual(gh.sent, [])  # status only read; the hold came before the base step
+        self.assertTrue(self.base()["held"])
+        self.assertIn("Release Testing: green", self.posts(fake)[0])
+
+    def test_an_applied_instruction_is_not_applied_twice(self) -> None:
+        # The hold was saved, then the runner died before its answer went out.
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent add rule", "mentions": [EXPECTED_MEMBER]}]
+        state = json.loads((self.dir / "state.json").read_text())
+        state["rules"] = ["wait for Pietro"]
+        state["instructions"] = {"MSG-1": "Noted as standing instruction 1: wait for Pietro"}
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.ai = ai({"action": "add_rule", "rule": "wait for Pietro"})
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(conclusion="failure")))
+        bot.turn()
+        self.assertIn("Noted as standing instruction 1: wait for Pietro (re MSG-1)", self.posts(fake)[0])
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["rules"], ["wait for Pietro"])
+        self.assertEqual([t for t in self.thoughts if "operator wrote" in t], [])  # no second AI call
+
+    def test_holding_with_an_open_pr_turns_off_auto_merge(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["weekly"]["base"] = {"pr": "https://github.com/dfinity/dre/pull/2300"}
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+                        "text": "@Release Agent hold", "mentions": [EXPECTED_MEMBER]}]
+        self.ai = ai({"action": "hold_base"})
+        gh = gh_for(run(), token="t")
+        gh.responses["repos/dfinity/dre/pulls/2300"] = {"state": "open", "node_id": "PR_1"}
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        bot.turn()
+        self.assertIn("turned off auto-merge on https://github.com/dfinity/dre/pull/2300", self.posts(fake)[0])
+        self.assertIn("disablePullRequestAutoMerge", gh.sent[0][2]["query"])
+        no_token = gh_for(run())
+        no_token.responses["repos/dfinity/dre/pulls/2300"] = {"state": "open", "node_id": "PR_1"}
+        self.thread[0]["id"] = "MSG-2"
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 11, 30, tzinfo=UTC), no_token)
+        bot2.turn()
+        self.assertIn("I can't stop https://github.com/dfinity/dre/pull/2300 myself", self.posts(fake2)[0])
+
+    def test_a_closed_base_pr_is_said_once_and_left_to_dre(self) -> None:
+        gh = gh_for(run(), token="t", pulls=[{"html_url": "https://github.com/dfinity/dre/pull/2299",
+                                               "state": "closed", "merged_at": None}])
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        self.assertIn("base left to DRE", bot.turn())
+        self.assertIn("closed without merging", self.posts(fake)[0])
+        self.assertTrue(self.base()["stopped"])
+        bot2, fake2 = self.bot(dt.datetime(2026, 12, 3, 12, 0, tzinfo=UTC), gh)
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_instructions_still_count_after_requests_close(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["weekly"]["closed"] = True
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.thread = [
+            {"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
+             "text": "@Release Agent hold base", "mentions": [EXPECTED_MEMBER]},
+            {"id": "MSG-2", "author": "M-999", "replyTo": "MSG-Q", "createdAt": 3, "text": "#1234 please"},
+        ]
+        self.ai = ai({"action": "hold_base"})
+        self.answers[(OPEN_MESSAGING, "listMentions")] = []
+        saturday = dt.datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+        bot, fake = self.bot(saturday, gh_for(run(), token="t"))
+        self.assertTrue(bot.has_news())
+        bot.turn()
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # the instruction; the late request gets nothing
+        self.assertIn("Holding base", posts[0])
+        self.assertTrue(self.base()["held"])
+
+    def test_news_when_base_is_due_on_a_closed_thread(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["weekly"]["closed"] = True
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.answers[(OPEN_MESSAGING, "listMentions")] = []
+        bot, _ = self.bot(dt.datetime(2026, 12, 6, 17, 30, tzinfo=UTC), gh_for(run()))
+        self.assertTrue(bot.has_news())
+
+    def test_the_rule_check_sees_this_look(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["rules"] = ["only when green"]
+        state["weekly"]["base"] = {"testing": {"state": "red", "sha": OLD, "run": "1/1", "url": "u"},
+                                   "checkedAt": "2026-12-03T10:00:00+00:00", "saidRed": "1/1"}
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.ai = ai({"allow": True, "why": "green"})
+        bot, _ = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(), token="t"))
+        bot.turn()
+        self.assertIn("Release Testing: green on 4f3ca11c", self.thoughts[0])
+
+    def test_rules_with_the_ai_off_fail_closed(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["rules"] = ["wait for Pietro"]
+        (self.dir / "state.json").write_text(json.dumps(state))
+        with mock.patch.object(release_bot, "OPERATORS", frozenset()):
+            gh = gh_for(run(), token="t")
+            bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+            self.assertIn("held by a standing instruction", bot.turn())
+        self.assertEqual(self.thoughts, [])
+        self.assertEqual(gh.sent, [])
+        self.assertIn("AI use is switched off", self.posts(fake)[0])
+
+    def test_a_refused_ai_call_is_a_no_for_the_hour(self) -> None:
+        state = json.loads((self.dir / "state.json").read_text())
+        state["rules"] = ["wait for Pietro"]
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.ai = {"ok": False, "message": "budget used up", "body": ""}
+        gh = gh_for(run(), token="t")
+        bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
+        self.assertIn("held by a standing instruction", bot.turn())
+        self.assertIn("AI unavailable", self.posts(fake)[0])
+        bot2, _ = self.bot(dt.datetime(2026, 12, 3, 11, 15, tzinfo=UTC), gh)
+        bot2.turn()
+        self.assertEqual(len(self.thoughts), 1)  # cached: no new call within the hour
+        self.assertEqual(gh.sent, [])
 
     def test_news_when_base_is_due(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = []

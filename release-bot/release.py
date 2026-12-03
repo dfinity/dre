@@ -88,52 +88,96 @@ def index_lists(gh: GitHub, rc: str) -> bool:
     return registered(read_index(gh)[0], rc)
 
 
-def open_base_pr(gh: GitHub, rc: str, sha: str, testing_url: str) -> str:
-    """Open the PR adding `rc`'s base to release-index.yaml, with auto-merge. Returns its URL.
+@dataclass(frozen=True)
+class BasePR:
+    """Where the PR adding base stands."""
 
-    Safe to run again: an existing PR for the same branch is returned as is,
-    and a branch left by an interrupted run is reused. Returns "" when main
-    already lists `rc` (someone registered it by hand).
+    state: str  # "opened" (just now), "open", "merged", "closed" (without merging) or "listed"
+    url: str = ""
+
+
+AUTO_MERGE = ("mutation($id: ID!) { enablePullRequestAutoMerge("
+              "input: {pullRequestId: $id, mergeMethod: SQUASH}) { clientMutationId } }")
+NO_AUTO_MERGE = ("mutation($id: ID!) { disablePullRequestAutoMerge("
+                 "input: {pullRequestId: $id}) { clientMutationId } }")
+
+
+def pr_body(rc: str, sha: str, testing_url: str) -> str:
+    return (f"Release Testing passed on `{rc}` at `{sha}` ({testing_url}).\n\n"
+            "Opened by the Release Agent; it merges once CI passes. The release "
+            "controller then drafts the release notes.")
+
+
+def open_base_pr(gh: GitHub, rc: str, sha: str, testing_url: str) -> BasePR:
+    """Make sure a PR adds `rc`'s base at `sha` to release-index.yaml, with auto-merge.
+
+    Safe to run again. An open PR from an earlier try is brought up to `sha`;
+    a merged one is done; one closed without merging is left alone (DRE
+    closed it: the bot doesn't reopen it). A branch left by an interrupted
+    try is rewritten to main's index plus this entry, so it can never carry
+    an older commit than the one tested. Returns "listed" when main already
+    lists `rc` (registered by hand).
     """
     branch = BRANCH_PREFIX + rc
+    main_text, _ = read_index(gh)
     existing = gh.get(f"{DRE_REPO}/pulls?head=dfinity:{branch}&state=all&per_page=1") or []
     if existing:
-        return str(existing[0]["html_url"])
-    if index_lists(gh, rc):
-        return ""
-    main = gh.get(f"{DRE_REPO}/git/ref/heads/main")
-    if not main:
-        raise GitHubError("dfinity/dre has no main branch")
-    try:
-        gh.send("POST", f"{DRE_REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": main["object"]["sha"]})
-    except GitHubError as exc:
-        if exc.status != 422:  # 422: the branch exists, from an earlier try
-            raise
+        pr = existing[0]
+        url = str(pr["html_url"])
+        if pr.get("merged_at"):
+            return BasePR("merged", url)
+        if pr.get("state") != "open":
+            return BasePR("closed", url)
+    elif registered(main_text, rc):
+        return BasePR("listed")
+    desired = with_base(main_text, rc, sha) if not registered(main_text, rc) else main_text
+    if not existing:
+        main = gh.get(f"{DRE_REPO}/git/ref/heads/main")
+        if not main:
+            raise GitHubError("dfinity/dre has no main branch")
+        try:
+            gh.send("POST", f"{DRE_REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": main["object"]["sha"]})
+        except GitHubError as exc:
+            if exc.status != 422:  # 422: the branch exists, from an interrupted try
+                raise
     text, blob = read_index(gh, branch)
-    if not registered(text, rc):
+    if text != desired:
         gh.send("PUT", f"{DRE_REPO}/contents/{INDEX}", {
             "message": f"Add new release entry for {rc}",
-            "content": base64.b64encode(with_base(text, rc, sha).encode()).decode(),
+            "content": base64.b64encode(desired.encode()).decode(),
             "sha": blob,
             "branch": branch,
         })
+    if existing:
+        pr = existing[0]
+        gh.send("PATCH", f"{DRE_REPO}/pulls/{pr['number']}", {"body": pr_body(rc, sha, testing_url)})
+        return BasePR("open", str(pr["html_url"]))
     pr = gh.send("POST", f"{DRE_REPO}/pulls", {
         "title": f"Add new release entry for {rc}",
         "head": branch,
         "base": "main",
-        "body": (f"Release Testing passed on `{rc}` at `{sha}` ({testing_url}).\n\n"
-                 "Opened by the Release Agent; it merges once CI passes. The release "
-                 "controller then drafts the release notes."),
+        "body": pr_body(rc, sha, testing_url),
     })
+    set_auto_merge(gh, str(pr["node_id"]), True)
+    return BasePR("opened", str(pr["html_url"]))
+
+
+def set_auto_merge(gh: GitHub, node_id: str, on: bool) -> bool:
+    """Turn auto-merge on or off for a PR. Returns whether GitHub took it."""
     try:
-        gh.send("POST", "graphql", {
-            "query": "mutation($id: ID!) { enablePullRequestAutoMerge("
-                     "input: {pullRequestId: $id, mergeMethod: SQUASH}) { clientMutationId } }",
-            "variables": {"id": pr["node_id"]},
-        })
+        gh.send("POST", "graphql", {"query": AUTO_MERGE if on else NO_AUTO_MERGE, "variables": {"id": node_id}})
+        return True
     except GitHubError:
-        pass  # the PR is open either way; DRE can merge it
-    return str(pr["html_url"])
+        return False
+
+
+def pr_auto_merge(gh: GitHub, url: str, on: bool) -> bool:
+    """Auto-merge on or off for the base PR at `url`. False if it can't be done."""
+    number = url.rstrip("/").rsplit("/", 1)[-1]
+    pr = gh.get(f"{DRE_REPO}/pulls/{number}") if number.isdigit() else None
+    if not pr or pr.get("state") != "open":
+        return False
+    return set_auto_merge(gh, str(pr["node_id"]), on)
 
 
 def red_text(rc: str, t: Testing) -> str:
