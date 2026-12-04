@@ -140,15 +140,20 @@ class FetchTest(unittest.TestCase):
 
     def test_the_lookup_summarizes_the_latest_rollouts(self) -> None:
         held = rollout("upgrading_subnets", b1=[subnet(IO67A, "waiting_for_alerts_gone", "Task batch_1.wait_until_no_alerts.0 in state Running")])
-        look = lookups.Lookups(gh_for(run()), opener=dashboard([held]), now=lambda: SUNDAY + dt.timedelta(days=1))
+        old = rollout("complete", name="rc--2026-11-27_03-20", dispatched=SUNDAY - dt.timedelta(days=7),
+                      b1=[subnet(IO67A, "complete")], b2=[subnet(SHEFU, "complete"), subnet(NNS, "complete")])
+        look = lookups.Lookups(gh_for(run()), opener=dashboard([held, old]), now=lambda: SUNDAY + dt.timedelta(days=1))
         out, failed = look.run("rollouts", {})
         self.assertFalse(failed)
-        got = json.loads(out)["rollouts"][0]
-        self.assertEqual((got["state"], got["guestos"]), ("upgrading_subnets", "d3a3e2bb"))
-        self.assertEqual(got["batches"][0], {"batch": 1, "planned": "Mon 07 Dec 09:00 UTC",
-                                             "subnets": {"waiting_for_alerts_gone": ["io67a"]},
-                                             "airflow": "Task batch_1.wait_until_no_alerts.0 in state Running"})
-        self.assertEqual(got["batches"][1]["subnets"], {"pending": ["shefu", "tdb26"]})
+        active, done = json.loads(out)["rollouts"]
+        self.assertEqual((active["state"], active["guestos"], active["batches"], active["batches_complete"]),
+                         ("upgrading_subnets", "d3a3e2bb", 2, 0))
+        self.assertEqual(active["unfinished"][0], {"batch": 1, "planned": "Mon 07 Dec 09:00 UTC",
+                                                   "subnets": {"waiting_for_alerts_gone": ["io67a"]},
+                                                   "airflow": "Task batch_1.wait_until_no_alerts.0 in state Running"})
+        self.assertEqual(active["unfinished"][1]["subnets"], {"pending": ["shefu", "tdb26"]})
+        self.assertEqual((done["state"], done["batches_complete"]), ("complete", 2))
+        self.assertNotIn("unfinished", done)  # a finished rollout is only counted
 
 
 class BotRolloutTest(unittest.TestCase):
@@ -200,6 +205,32 @@ class BotRolloutTest(unittest.TestCase):
         self.assertFalse(bot2.has_news())  # said: nothing new
         bot2.iteration(heartbeat=False)
         self.assertEqual(self.posts(fake2), [])
+
+    def test_a_hold_names_the_alerts_holding_it(self) -> None:
+        self.data = [rollout("upgrading_subnets", dispatched=SUNDAY - dt.timedelta(days=1),
+                             b1=[subnet(IO67A, "waiting_for_alerts_gone", "Task batch_1.wait_until_no_alerts.0 in state Running")])]
+        gate: list[str] = []
+
+        def opener(req: Any, timeout: float = 0) -> io.BytesIO:
+            if req.full_url == rollouts.API:
+                return io.BytesIO(json.dumps(self.data).encode())
+            gate.append(req.data.decode())
+            return io.BytesIO(json.dumps({"status": "success", "data": {"resultType": "vector", "result": [
+                {"metric": {"alertname": "IC_Subnet_SlowFinalization", "ic_subnet": IO67A}, "value": [1, "3"]}]}}).encode())
+
+        bot, fake = self.bot()
+        bot.opener = opener
+        bot.iteration(heartbeat=False)  # first look: the clock starts
+        self.now += dt.timedelta(minutes=25)
+        bot2, fake2 = self.bot()
+        bot2.opener = opener
+        bot2.iteration(heartbeat=False)
+        posts = self.posts(fake2)
+        self.assertEqual(len(posts), 1)
+        self.assertIn("is held: subnet io67a (batch 1)", posts[0])
+        self.assertIn("Alerts holding it: IC_Subnet_SlowFinalization.", posts[0])
+        self.assertIn("ic_subnet%3D%22" + IO67A, gate[0])  # the gate's own query, for that subnet
+        self.assertIn("severity%3D%22page%22", gate[0])
 
     def test_off_by_default(self) -> None:
         with mock.patch.object(release_bot, "ROLLOUTS", False):

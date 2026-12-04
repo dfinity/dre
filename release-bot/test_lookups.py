@@ -9,6 +9,7 @@ import re
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -116,6 +117,70 @@ class LookupsTest(unittest.TestCase):
         out, failed = self.run_lookup("nns_proposals", {"versions": [TIP]})
         self.assertTrue(failed)
         self.assertIn("couldn't read the NNS proposal list (URLError)", out)
+
+    def victoria(self, answers: dict[str, Any], seen: list[str]) -> Any:
+        """VictoriaMetrics: the answer for each query whose text contains a key."""
+        def opener(req: Any, timeout: float = 0) -> io.BytesIO:
+            query = urllib.parse.parse_qs(req.data.decode())["query"][0]
+            seen.append(query)
+            result: Any = next((v for k, v in answers.items() if k in query), [])
+            return io.BytesIO(json.dumps({"status": "success", "data": {"resultType": "vector", "result": result}}).encode())
+        return opener
+
+    def test_alerts_firing_and_for_how_long(self) -> None:
+        stalled = {"alertname": "IC_Subnet_Stalled", "severity": "page", "ic": "mercury", "ic_subnet": "zkqpl-tzsx4"}
+        down = {"alertname": "ApiBoundaryNodeDown", "severity": "notify", "ic": "mercury", "ic_node": "4fssn-4vi43"}
+        seen: list[str] = []
+        opener = self.victoria({"ALERTS_FOR_STATE": [{"metric": stalled, "value": [1, "2523120"]}],
+                                "ALERTS{": [{"metric": {**down, "alertstate": "firing"}, "value": [1, "1"]},
+                                            {"metric": {**stalled, "alertstate": "firing"}, "value": [1, "1"]}]}, seen)
+        out, failed = self.run_lookup("alerts", {"subnet": "zkqpl"}, opener=opener)
+        self.assertFalse(failed)
+        self.assertEqual(out["firing"], [
+            {"alert": "IC_Subnet_Stalled", "severity": "page", "network": "mercury", "subnet": "zkqpl", "firing_for": "42052 min"},
+            {"alert": "ApiBoundaryNodeDown", "severity": "notify", "network": "mercury", "node": "4fssn"}])  # pages first
+        self.assertIn('ic_subnet=~"zkqpl.*"', seen[0])
+        self.assertIn('alertstate="firing"', seen[0])
+        bad, failed = self.run_lookup("alerts", {"subnet": 'x"} or vector(1)'}, opener=opener)
+        self.assertTrue(failed)  # nothing but a subnet id goes into the query
+
+    def test_metrics_are_capped(self) -> None:
+        rows = [{"metric": {"ic_active_version": f"{i:040x}"}, "value": [1, str(i)]} for i in range(35)]
+        out, failed = self.run_lookup("metrics", {"query": "count by (ic_active_version) (ic_replica_info)"},
+                                      opener=self.victoria({"ic_replica_info": rows}, []))
+        self.assertFalse(failed)
+        self.assertEqual((len(out["series"]), out["more"]), (30, 5))
+        self.assertEqual(out["series"][1], {"labels": {"ic_active_version": f"{1:040x}"}, "value": "1"})
+        too_long, failed = self.run_lookup("metrics", {"query": "x" * 501}, opener=self.victoria({}, []))
+        self.assertTrue(failed)
+
+    def test_a_failed_metrics_query_says_so(self) -> None:
+        def opener(req: Any, timeout: float = 0) -> io.BytesIO:
+            return io.BytesIO(json.dumps({"status": "error", "error": "parse error at char 3"}).encode())
+        out, failed = self.run_lookup("metrics", {"query": "rate("}, opener=opener)
+        self.assertTrue(failed)
+        self.assertIn("the metrics query failed: parse error at char 3", out)
+
+    def test_node_logs_newest_first_and_cut_short(self) -> None:
+        seen: list[Any] = []
+
+        def opener(req: Any, timeout: float = 0) -> io.BytesIO:
+            seen.append((req.full_url, json.loads(req.data)))
+            hits = [{"_source": {"timestamp": "2026-12-04T13:30:13.118Z", "SYSLOG_IDENTIFIER": "orchestrator",
+                                 "MESSAGE": "x" * 300}}]
+            return io.BytesIO(json.dumps({"hits": {"total": {"value": 270}, "hits": hits}}).encode())
+
+        out, failed = self.run_lookup("ic_node_logs", {"node": "zrgo2", "minutes": 10, "contains": "ERROR"}, opener=opener)
+        self.assertFalse(failed)
+        self.assertEqual(out["lines"], [{"at": "2026-12-04T13:30:13", "unit": "orchestrator", "line": "x" * 160}])
+        url, body = seen[0]
+        self.assertTrue(url.startswith(lookups.IC_LOGS + "/ic-logs-"))
+        self.assertIn("_search?ignore_unavailable=true", url)
+        self.assertEqual(body["query"]["bool"]["filter"][0], {"prefix": {"ic_node.keyword": "zrgo2"}})
+        self.assertEqual(body["query"]["bool"]["filter"][2], {"match_phrase": {"MESSAGE": "ERROR"}})
+        for args in ({"node": "zr"}, {"node": "zrgo2", "minutes": 600}, {"node": "*"}):
+            _, failed = self.run_lookup("ic_node_logs", args, opener=opener)
+            self.assertTrue(failed, args)
 
     def test_where_each_of_the_weeks_notes_stands(self) -> None:
         gh = self.notes_gh()

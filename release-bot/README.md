@@ -70,7 +70,7 @@ With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HO
 With `RELEASE_BOT_ROLLOUTS=1` the bot watches the IC OS rollouts that Airflow runs, through the rollout dashboard in dm1-dre1 (`rollouts.py`; its in-cluster API needs no credentials). It says in `#eng-release`, each in a message of its own and each once:
 
 - a new rollout, when it starts: the GuestOS revision, how many subnets and batches, and when the first batch goes;
-- a subnet held by alerts after its upgrade (`waiting_for_alerts_gone`) for 20 minutes: the rollout waits for them, and the message links the Airflow task; when the subnet then completes, that it cleared;
+- a subnet held by alerts after its upgrade (`waiting_for_alerts_gone`) for 20 minutes: the rollout waits for them; the message names the alerts holding it (the gate's own query) and links the Airflow task; when the subnet then completes, that it cleared;
 - a subnet in error, and the rollout turning `problem` or `failed`: with the Airflow link, for DRE to look at;
 - the rollout finishing.
 
@@ -89,7 +89,7 @@ Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instru
 | `check_prs` | the weekly PR check |
 | `none` | a short answer |
 
-Before it answers, the AI can look things up (`lookups.py`), as tools of `agentThinkChat`: the NNS proposals that elect IC OS versions (from the ICP dashboard's public API), where each of the week's release notes stands, Release Testing, `release-index.yaml`, the day's `rc--` branches, PRs in `dfinity/dre` and `dfinity/ic`, and the IC OS rollouts (from the rollout dashboard). Asked "have the proposals been submitted?", it checks the NNS and answers with the proposal numbers. Lookups only read; the code runs them and hands the results back, and the AI ends by naming one action, which the code checks as before. Each step is one AI call, metered against the agent's daily budget: at most 5 per message, and the last one must answer.
+Before it answers, the AI can look things up (`lookups.py`), as tools of `agentThinkChat`: the NNS proposals that elect IC OS versions (from the ICP dashboard's public API), where each of the week's release notes stands, Release Testing, `release-index.yaml`, the day's `rc--` branches, PRs in `dfinity/dre` and `dfinity/ic`, the IC OS rollouts (from the rollout dashboard), the alerts firing on IC mainnet and one PromQL query at a time (from `victoria.mainnet`, the metrics Airflow's rollout gate reads), and an IC node's recent log lines (from the read-only Elasticsearch ingress). None of these needs a credential. Asked "have the proposals been submitted?", it checks the NNS and answers with the proposal numbers. Lookups only read; the code runs them and hands the results back, and the AI ends by naming one action, which the code checks as before. Each step is one AI call, metered against the agent's daily budget: at most 5 per message, and the last one must answer.
 
 Without `agentThinkChat` (`RELEASE_BOT_LOOKUPS=0`, or while Open Agents refuses it, retried after an hour), the AI answers in one `agentThink` call from the bot's facts alone.
 
@@ -128,6 +128,8 @@ Environment variables:
 | `RELEASE_BOT_NOTES_HOUR_UTC` | `10` | the Friday hour (UTC) from which the notes PRs are merged |
 | `RELEASE_BOT_ROLLOUTS` | `0` | `1` says in `#eng-release` when a rollout starts, is held by alerts, fails or finishes |
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
+| `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |
+| `RELEASE_BOT_IC_LOGS` | `https://elasticsearch.mainnet.dfinity.network` | IC node logs |
 | `RELEASE_BOT_LOOKUPS` | `1` | `0` answers DRE's instructions from the bot's facts alone, without lookups |
 | `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |

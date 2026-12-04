@@ -1072,7 +1072,14 @@ class Bot:
         said, record = self.rollout_events()
         self.state["rollouts"] = record
         self.save_state()  # recorded before it is said: at worst it's never said, never twice
-        for _, text in said:
+        look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
+        for key, text in said:
+            if key.startswith("held:"):
+                try:  # which alerts hold it, by the rollout gate's own query
+                    names = look.gate_alerts(key.split(":")[1])
+                    text += f" Alerts holding it: {', '.join(names)}." if names else ""
+                except (lookups.LookupFailed, ValueError) as exc:
+                    self.log(f"Gate alerts not read: {exc}")
             self.alert(text)
         return f"{len(said)} said" if said else ""
 

@@ -95,23 +95,31 @@ def recent(rollouts: list[dict[str, Any]], now: dt.datetime) -> list[dict[str, A
 
 
 def summary(rollouts: list[dict[str, Any]], now: dt.datetime, limit: int = 3) -> list[dict[str, Any]]:
-    """The latest rollouts for the AI: state, revision, and each batch's subnets by state."""
+    """The latest rollouts for the AI. A finished one is counted; an active one lists its unfinished batches."""
     out = []
     for r in recent(rollouts, now)[:limit]:
-        rows = []
-        for n, b in batches(r):
-            states: dict[str, list[str]] = {}
-            for s in b.get("subnets") or []:
-                states.setdefault(str(s.get("state")), []).append(str(s.get("subnet_id", ""))[:5])
-            row: dict[str, Any] = {"batch": n, "planned": short(when(b.get("planned_start_time"))), "subnets": states}
-            problems = [comment(s) for s in b.get("subnets") or [] if s.get("state") in ("error", "waiting_for_alerts_gone")]
-            if problems:
-                row["airflow"] = problems[0]
-            rows.append(row)
-        out.append({"name": r.get("name"), "state": r.get("state"),
-                    "guestos": str((r.get("conf") or {}).get("git_revision", ""))[:8],
-                    "dispatched": short(when(r.get("dispatch_time"))), "note": r.get("note"),
-                    "batches": rows, "airflow": r.get("display_url"), "dashboard": PAGE})
+        plan = batches(r)
+        done = [n for n, b in plan if all(s.get("state") == "complete" for s in b.get("subnets") or [])]
+        item: dict[str, Any] = {"name": r.get("name"), "state": r.get("state"),
+                                "guestos": str((r.get("conf") or {}).get("git_revision", ""))[:8],
+                                "dispatched": short(when(r.get("dispatch_time"))), "note": r.get("note"),
+                                "batches": len(plan), "batches_complete": len(done)}
+        if r.get("state") not in ACTIVE_SKIP:
+            rows = []
+            for n, b in plan:
+                if n in done:
+                    continue
+                states: dict[str, list[str]] = {}
+                for s in b.get("subnets") or []:
+                    states.setdefault(str(s.get("state")), []).append(str(s.get("subnet_id", ""))[:5])
+                row: dict[str, Any] = {"batch": n, "planned": short(when(b.get("planned_start_time"))), "subnets": states}
+                problems = [comment(s) for s in b.get("subnets") or [] if s.get("state") in ("error", "waiting_for_alerts_gone")]
+                if problems:
+                    row["airflow"] = problems[0]
+                rows.append(row)
+            item["unfinished"] = rows[:12]
+            item["airflow"] = r.get("display_url")
+        out.append(item)
     return out
 
 
