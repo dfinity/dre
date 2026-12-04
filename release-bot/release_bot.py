@@ -918,8 +918,8 @@ class Bot:
             if answer is not None:
                 return think.parse_choice(answer.get("input"))
             if not uses:
-                # Text instead of a tool call: read an answer from it, as from agentThink.
-                return think.parse_instruction(think.blocks_text(blocks))
+                # Text instead of a tool call: a JSON action, or plain prose kept as the reply.
+                return think.parse_text_answer(think.blocks_text(blocks))
             if final:
                 break
             messages.append({"role": "assistant", "content": blocks})

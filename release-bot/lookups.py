@@ -300,8 +300,12 @@ class Lookups:
         if not isinstance(data, dict) or data.get("status") != "success":
             raise LookupFailed(f"the metrics query failed: {weekly.plain(str((data or {}).get('error', '')), 160)}")
         result = (data.get("data") or {}).get("result")
-        if (data.get("data") or {}).get("resultType") == "scalar":
+        kind = (data.get("data") or {}).get("resultType")
+        if kind in ("scalar", "string"):
             return [{"metric": {}, "value": result}]
+        if kind != "vector":  # a range (x[5m]) comes back as a matrix, whose rows hold "values"
+            raise LookupFailed(f"the query returned a {weekly.plain(str(kind), 20)}, not a single value per series: "
+                               "ask for one, e.g. max_over_time(x[5m]) instead of x[5m]")
         return [r for r in result or [] if isinstance(r, dict)]
 
     def subnet_of(self, args: dict[str, Any]) -> str:
@@ -334,8 +338,9 @@ class Lookups:
         return out
 
     @staticmethod
-    def alert_key(m: dict[str, Any]) -> tuple[str, str, str]:
-        return str(m.get("alertname")), str(m.get("ic_subnet", "")), str(m.get("ic_node", ""))
+    def alert_key(m: dict[str, Any]) -> frozenset[tuple[str, str]]:
+        """An alert's identity: all its labels but the series name and its state (ALERTS_FOR_STATE has neither)."""
+        return frozenset((str(k), str(v)) for k, v in m.items() if k not in ("__name__", "alertstate"))
 
     def page_alerts(self) -> list[tuple[str, str, float]]:
         """Page alerts firing on IC mainnet, the gate's ignored ones aside: (name, subnet id, seconds active)."""

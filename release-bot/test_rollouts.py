@@ -124,6 +124,21 @@ class EventsTest(unittest.TestCase):
         said, _ = rollouts.events([done], seen, SUNDAY + dt.timedelta(days=8))
         self.assertEqual([t for _, t in said], ["The rollout of rc--2026-12-03_11-52 is complete: 3 subnets on GuestOS d3a3e2bb."])
 
+    def test_an_error_is_never_said_twice_however_much_else_happens(self) -> None:
+        many = [subnet(f"s{i:04d}-aaaaa", "waiting_for_alerts_gone") for i in range(30)]
+        t0 = SUNDAY + dt.timedelta(days=1)
+        failing = rollout("upgrading_subnets", b1=[subnet(IO67A, "error", "Task x in state Failed")], b2=many)
+        said, seen = rollouts.events([failing], {}, t0)
+        self.assertEqual(len(said), 1)  # the error
+        said, seen = rollouts.events([failing], seen, t0 + dt.timedelta(minutes=25))
+        self.assertEqual(len(said), 30)  # 30 holds
+        cleared = rollout("upgrading_subnets", b1=[subnet(IO67A, "error", "Task x in state Failed")],
+                          b2=[{**s, "state": "complete"} for s in many])
+        said, seen = rollouts.events([cleared], seen, t0 + dt.timedelta(minutes=30))
+        self.assertEqual(len(said), 30)  # 30 clearings, 61 keys in all
+        said, _ = rollouts.events([cleared], seen, t0 + dt.timedelta(minutes=31))
+        self.assertEqual(said, [])  # the error, still on the dashboard, isn't said again
+
     def test_a_failed_rollout_seen_first_is_left_alone(self) -> None:
         said, _ = rollouts.events([rollout("failed", b1=[subnet(IO67A, "error", "x")])], {}, SUNDAY + dt.timedelta(days=1))
         self.assertEqual(said, [])
