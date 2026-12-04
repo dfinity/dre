@@ -1205,10 +1205,11 @@ class Bot:
                 notes_line = ("Release notes PRs: no longer merged automatically (Sunday's 18:00 UTC cutoff "
                               "has passed); DRE merges any still open")
             left = (w.get("notes") or {}).get("left")
-            if merged_notes and left == []:
-                notes_line += f"; all of this week's are merged: {', '.join(merged_notes)}"
-            elif merged_notes:
-                notes_line += f"; merged so far: {', '.join(merged_notes)}"
+            if left == []:  # by me or by DRE
+                notes_line += "; all of this week's are merged"
+                notes_line += f" ({', '.join(merged_notes)} by me)" if merged_notes else ""
+            else:
+                notes_line += f"; merged so far: {', '.join(merged_notes)}" if merged_notes else ""
                 notes_line += f"; not merged yet: {', '.join(left)}" if left else ""
             lines.append(notes_line + ".")
         lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
@@ -1241,10 +1242,11 @@ class Bot:
             return "nothing from me until DRE says to resume: the week's base and release notes are on hold."
         if b.get("listed") or b.get("prMerged"):
             left = (w.get("notes") or {}).get("left")
-            if merged_notes and left == []:
-                # Every note the week needs is merged: only the proposals and the vote are left.
-                return (f"all of this week's release notes are merged ({', '.join(merged_notes)}), and each "
-                        f"merge makes the release controller submit that version's proposal; {after}.")
+            if left == []:
+                # Every note the week needs is merged, by me or by DRE: only the proposals and the vote are left.
+                mine = f" ({', '.join(merged_notes)} by me)" if merged_notes else ""
+                return (f"all of this week's release notes are merged{mine}, and each merge makes the "
+                        f"release controller submit that version's proposal; {after}.")
             if merged_notes:
                 # Some merged, not necessarily all: the rest still follow the usual path.
                 rest = f"the rest ({', '.join(left)})" if left else "this week's other notes PRs"

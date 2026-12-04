@@ -409,6 +409,15 @@ class NextStepsTest(unittest.TestCase):
         self.assertNotIn("other notes", steps)
         self.assertIn("trusted neurons vote", steps)
 
+    def test_notes_merged_by_dre_count_as_merged(self) -> None:
+        with mock.patch.object(release_bot, "NOTES", True):
+            bot, w = self.bot({"left": []})  # every note published, none of them merged by the bot
+            steps = bot.next_steps(w)
+            facts = bot.facts(w)
+        self.assertIn("all of this week's release notes are merged, and each merge", steps)
+        self.assertNotIn("drafts the release notes", steps)
+        self.assertIn("all of this week's are merged.", facts)
+
     def test_the_notes_still_open_are_named(self) -> None:
         with mock.patch.object(release_bot, "NOTES", True):
             bot, w = self.bot({"merged": ["https://github.com/dfinity/dre/pull/2224"],
