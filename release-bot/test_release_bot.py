@@ -959,6 +959,101 @@ class ErrorAlertTest(unittest.TestCase):
         self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", self.posts(fake)[0])
 
 
+class ShutdownTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a_stop_mid_turn_still_ends_the_turn(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+
+        def stopped() -> str:
+            raise SystemExit(0)  # what stop_on_sigterm raises when Kubernetes stops the pod
+
+        bot.turn = stopped  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertEqual(fake.methods()[-1], "agentEndTurn")  # the lease is released, not left 15 minutes
+
+    def sigterm(self, bot: Bot) -> Any:
+        """The SIGTERM handler stop_on_sigterm installs for `bot` (the real one restored after the test)."""
+        import signal
+        before = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        release_bot.stop_on_sigterm(bot)
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        return lambda: handler(signal.SIGTERM, None)
+
+    def test_sigterm_while_idle_exits_at_once(self) -> None:
+        bot, _, _ = make_bot(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}), self.dir)
+        with self.assertRaises(SystemExit):
+            self.sigterm(bot)()
+
+    def test_sigterm_while_claiming_waits_then_ends_the_turn(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+
+        def begin(_args: str) -> Any:
+            term()  # Kubernetes stops the pod while the claim is on its way: the call still finishes
+            return {"ok": True}
+
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = begin
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        # The claim went through, so the turn is ended; nothing else runs.
+        self.assertEqual(fake.methods()[-2:], ["agentBeginTurn", "agentEndTurn"])
+        self.assertNotIn("listMentions", fake.methods())
+
+    def test_sigterm_while_ending_waits_for_the_end(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+        ended: list[str] = []
+
+        def end(args: str) -> Any:
+            term()  # the stop comes while the turn is being ended
+            ended.append(args)
+            return {"ok": True}
+
+        answers[(OPEN_AGENTS, "agentEndTurn")] = end
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertEqual(len(ended), 1)  # the end finished, then the stop was honored
+        self.assertIn("journalAppend", fake.methods())  # the turn itself had completed
+
+    def test_sigterm_while_a_claim_is_refused_exits_after_it(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+
+        def refused(_args: str) -> Any:
+            term()
+            return {"ok": False, "message": "budget used up"}
+
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = refused
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertNotIn("agentEndTurn", fake.methods())  # no turn of ours to end
+
+    def test_a_turn_claimed_by_a_stopped_pod_is_no_trouble(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = {"ok": False, "message": "turn already claimed (run #101 live for 0 min) "
+                                                    "- the lease releases on agentEndTurn or expires after 15 min"}
+        (self.dir / "state.json").write_text(json.dumps({"errors": {"loop": {"count": 1, "since": "2026-12-04 14:49", "said": "2026-12-04"}}}))
+        for _ in range(3):
+            bot, fake, _ = make_bot(answers, self.dir)
+            bot.run(once=True)
+            self.assertEqual(bot.refusal, release_bot.CLAIMED)
+            self.assertNotIn("postMessage", fake.methods())  # neither a new heads-up nor "back to normal"
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["errors"]["loop"]["count"], 1)
+
+
 class SetupTest(unittest.TestCase):
     def test_refuses_a_key_that_is_not_the_release_agent(self) -> None:
         answers = {(OPEN_TEAM, "myMember"): [{"memberId": "M-8000342", "kind": "employee"}]}

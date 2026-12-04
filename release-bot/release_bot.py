@@ -23,6 +23,7 @@ maps it to one of a few actions, and the code checks and does it (think.py).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import functools
 import getpass
@@ -30,6 +31,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,7 +40,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterator, cast
 
 import airflow
 import hook
@@ -135,6 +137,9 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
+# Bot.refusal while another run still holds the turn's lease: a pod stopped mid-turn leaves one,
+# and Open Agents expires it within 15 minutes. Not trouble either.
+CLAIMED = "claimed"
 HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
 HOOK_PORT = int(os.environ.get("RELEASE_BOT_HOOK_PORT", "8080"))
 STATE_FILE = Path(
@@ -380,6 +385,9 @@ class Bot:
     rollout_looked: float | None = None
     # How Airflow is reached (airflow.Airflow's open_); tests pass their own.
     airflow_open: Callable[..., Any] | None = None
+    # A stop (SIGTERM) that came while claiming or ending a turn, held until that call is done.
+    stop_pending: bool = False
+    shield: int = 0
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -1670,6 +1678,23 @@ class Bot:
                      " may not have been listed.")
         return note
 
+    @contextlib.contextmanager
+    def shielded(self) -> Iterator[None]:
+        """Hold off a stop (SIGTERM) while the block runs: claiming or ending a turn must finish.
+
+        The stop is honored by honor_stop(), at a point where the turn will still be ended.
+        """
+        self.shield += 1
+        try:
+            yield
+        finally:
+            self.shield -= 1
+
+    def honor_stop(self) -> None:
+        """Exit now if a stop came while shielded."""
+        if self.stop_pending and not self.shield:
+            raise SystemExit(0)
+
     def iteration(self, heartbeat: bool = True, next_run_ns: int | None = None) -> int:
         """Check in and, unless paused, take one turn. Returns the spec's interval in seconds.
 
@@ -1692,16 +1717,22 @@ class Bot:
             self.log("Paused in Open Agents; sleeping.")
             self.refusal = PAUSED
             return min(interval, 900)
-        begin = self.call(OPEN_AGENTS, "agentBeginTurn")
+        with self.shielded():  # a stop waits until it's known whether the turn is ours
+            begin = self.call(OPEN_AGENTS, "agentBeginTurn")
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
-            self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
-                                     safe="Open Agents declined the turn")
+            if "already claimed" in str(begin.get("message", "")):
+                self.refusal = CLAIMED  # it expires by itself; see stop_on_sigterm for the cause
+            else:
+                self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
+                                         safe="Open Agents declined the turn")
+            self.honor_stop()
             return interval
         # Mentions not answered are committed only once the turn is journaled: if
         # journaling fails, the next turn sees them again. A failure rolls back
         # to the state on disk, which already holds every reply that went out.
         try:
+            self.honor_stop()  # a stop that came while claiming: inside the try, so the turn is ended
             turn_failure: Exception | None = None
             try:
                 note = self.turn()
@@ -1745,11 +1776,13 @@ class Bot:
             # A begun turn is always ended, so Open Agents schedules the next one.
             next_ns = next_run_ns if next_run_ns is not None else self.now_ns() + interval * 1_000_000_000
             try:
-                ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
+                with self.shielded():  # a stop waits for the turn to be ended
+                    ended = self.call(OPEN_AGENTS, "agentEndTurn", f"(opt ({next_ns} : int))")
                 if not ended.get("ok"):
                     self.log(f"Open Agents refused to end the turn: {ended.get('message', '')}")
             except Exception as exc:
                 self.log(f"Could not end the turn: {str(exc)[:300]}")
+            self.honor_stop()
         self.log(note)
         return interval
 
@@ -1861,8 +1894,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.once:
         start_hook(bot)
+    stop_on_sigterm(bot)
     bot.run(once=args.once)
     return 0
+
+
+def stop_on_sigterm(bot: Bot) -> None:
+    """Exit cleanly when Kubernetes stops the pod.
+
+    By default SIGTERM ends Python at once, mid-turn, and the turn is never ended: Open Agents
+    then holds its lease for 15 minutes and refuses the next pod's turns. Now the signal becomes
+    SystemExit, which unwinds through iteration's finally and ends the turn (agentEndTurn). While
+    the bot is claiming or ending a turn (Bot.shielded), the stop waits for that call to finish.
+    """
+    def stop(_signum: int, _frame: Any) -> None:
+        bot.stop_pending = True
+        if not bot.shield:
+            raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
 
 
 def start_hook(bot: Bot) -> None:
