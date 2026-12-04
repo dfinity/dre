@@ -979,17 +979,67 @@ class ShutdownTest(unittest.TestCase):
             bot.iteration()
         self.assertEqual(fake.methods()[-1], "agentEndTurn")  # the lease is released, not left 15 minutes
 
-    def test_sigterm_becomes_a_clean_exit(self) -> None:
+    def sigterm(self, bot: Bot) -> Any:
+        """The SIGTERM handler stop_on_sigterm installs for `bot` (the real one restored after the test)."""
         import signal
         before = signal.getsignal(signal.SIGTERM)
-        try:
-            release_bot.stop_on_sigterm()
-            handler = signal.getsignal(signal.SIGTERM)
-            assert callable(handler)
-            with self.assertRaises(SystemExit):
-                handler(signal.SIGTERM, None)
-        finally:
-            signal.signal(signal.SIGTERM, before)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        release_bot.stop_on_sigterm(bot)
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        return lambda: handler(signal.SIGTERM, None)
+
+    def test_sigterm_while_idle_exits_at_once(self) -> None:
+        bot, _, _ = make_bot(loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}), self.dir)
+        with self.assertRaises(SystemExit):
+            self.sigterm(bot)()
+
+    def test_sigterm_while_claiming_waits_then_ends_the_turn(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+
+        def begin(_args: str) -> Any:
+            term()  # Kubernetes stops the pod while the claim is on its way: the call still finishes
+            return {"ok": True}
+
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = begin
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        # The claim went through, so the turn is ended; nothing else runs.
+        self.assertEqual(fake.methods()[-2:], ["agentBeginTurn", "agentEndTurn"])
+        self.assertNotIn("listMentions", fake.methods())
+
+    def test_sigterm_while_ending_waits_for_the_end(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+        ended: list[str] = []
+
+        def end(args: str) -> Any:
+            term()  # the stop comes while the turn is being ended
+            ended.append(args)
+            return {"ok": True}
+
+        answers[(OPEN_AGENTS, "agentEndTurn")] = end
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertEqual(len(ended), 1)  # the end finished, then the stop was honored
+        self.assertIn("journalAppend", fake.methods())  # the turn itself had completed
+
+    def test_sigterm_while_a_claim_is_refused_exits_after_it(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+        term = self.sigterm(bot)
+
+        def refused(_args: str) -> Any:
+            term()
+            return {"ok": False, "message": "budget used up"}
+
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = refused
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertNotIn("agentEndTurn", fake.methods())  # no turn of ours to end
 
     def test_a_turn_claimed_by_a_stopped_pod_is_no_trouble(self) -> None:
         answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
