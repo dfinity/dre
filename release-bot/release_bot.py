@@ -124,6 +124,7 @@ LOOKUPS = os.environ.get("RELEASE_BOT_LOOKUPS", "1") != "0"
 CHAT_RETRY_S = 3600
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
+PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
 HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
 HOOK_PORT = int(os.environ.get("RELEASE_BOT_HOOK_PORT", "8080"))
 STATE_FILE = Path(
@@ -190,6 +191,7 @@ class CallError(Exception):
     def __init__(self, message: str, safe: str | None = None) -> None:
         super().__init__(message)
         self.safe = safe if safe is not None else message
+        self.sanitized = safe is not None  # `safe` was written by the code, not copied from a response
 
 
 class ChatRefused(CallError):
@@ -227,10 +229,15 @@ def journal_reason(exc: Exception) -> str:
 
 
 def error_reason(exc: Exception) -> str:
-    """What the channel may hear about a failure: which call failed and how, never message text."""
+    """What the channel may hear about a failure: which call failed and how, never response text."""
     if isinstance(exc, weekly.GitHubError):
-        return str(exc)[:200]  # method, path without its query, and the HTTP status or error type
-    return journal_reason(exc)
+        return str(exc)[:200]  # written by weekly/release: method, path without its query, status or error type
+    if isinstance(exc, CallError):
+        if exc.sanitized:
+            return exc.safe[:200]
+        # "<method> refused: <the canister's words>": the canister's words stay out.
+        return str(exc).split(":", 1)[0][:80]
+    return type(exc).__name__
 
 
 def candid_text(value: str) -> str:
@@ -306,7 +313,7 @@ class Dfx:
     def call(self, canister: str, method: str, args: str = "()", query: bool = False,
              secret: str | None = None) -> Any:
         if (canister, method) not in ALLOWED_METHODS:
-            raise CallError(f"{method} is not on the allowed list")
+            raise CallError(f"{method} is not on the allowed list", safe=f"{method} is not on the allowed list")
         cmd = [DFX, "canister", "--ic", "--identity", self.identity, "call"]
         if query:
             cmd.append("--query")
@@ -354,6 +361,11 @@ class Bot:
     opener: Callable[..., Any] = urllib.request.urlopen
     # AI calls made for the message being worked out (decide), against think.MAX_STEPS.
     chat_calls: int = 0
+    # What the last turn's parts did (Bot.trouble's kinds): the failure, or None when it worked.
+    # Counted once the turn is journaled, so its saves never commit an unjournaled turn.
+    outcomes: dict[str, Exception | None] = field(default_factory=dict)
+    # Why the last iteration took no turn: Open Agents' refusal, PAUSED, or None (it took one).
+    refusal: CallError | str | None = None
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -512,7 +524,7 @@ class Bot:
                 f"{candid_text(reply_to)}, vec {{}}, \"\")")
         res = self.call(OPEN_MESSAGING, "postMessage", args)
         if not res.get("ok"):
-            raise CallError(f"postMessage refused: {res.get('message', '')}")
+            raise CallError(f"postMessage refused: {res.get('message', '')}", safe="postMessage refused")
         return str(res.get("id", ""))
 
     # ---- the weekly feature-build thread -----------------------------------
@@ -809,6 +821,21 @@ class Bot:
         if say:
             self.alert(ERROR_ALERT.format(what=TROUBLE_WHAT[kind], count=e["count"], since=e["since"],
                                           reason=error_reason(exc)))
+
+    def outcome(self, kind: str, exc: Exception | None = None) -> None:
+        """Note how part `kind` did this turn; a failure stands over a later success."""
+        if exc is not None or kind not in self.outcomes:
+            self.outcomes[kind] = exc
+
+    def count_outcomes(self, turn_failure: Exception | None) -> None:
+        """Count the journaled turn's failures, and say recoveries (trouble, trouble_over)."""
+        outcomes = {**self.outcomes, "turn": turn_failure}
+        self.outcomes = {}
+        for kind, exc in outcomes.items():
+            if exc is not None:
+                self.trouble(kind, exc)
+            else:
+                self.trouble_over(kind)
 
     def trouble_over(self, kind: str) -> None:
         """`kind` worked: forget its failures, and if the channel heard of them, say it works again."""
@@ -1423,16 +1450,17 @@ class Bot:
         # back mentions that are thread replies (they may be in it) rather than
         # answer them generically. Top-level mentions still get their reply.
         hold_thread_mentions = False
+        self.outcomes = {}
         if weekly_on:
             try:
                 weekly_note = self.weekly_turn()
-                self.trouble_over("weekly")
+                self.outcome("weekly")
             except Exception as exc:  # GitHub or a canister call failed: mentions still go on
                 self.state = dict(self.committed)
                 self.log(f"Weekly thread failed: {str(exc)[:300]}")
                 weekly_note = f"skipped this turn ({journal_reason(exc)})"
                 hold_thread_mentions = True
-                self.trouble("weekly", exc)
+                self.outcome("weekly", exc)
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()
@@ -1497,6 +1525,7 @@ class Bot:
                 self.state = dict(self.committed)
                 self.log(f"Base step failed: {str(exc)[:300]}")
                 base_note = f"skipped this turn ({journal_reason(exc)})"
+                self.outcome("weekly", exc)
             if base_note:
                 note += f" Base release: {base_note}."
         if weekly_on and NOTES and not hold_thread_mentions and self.replies_left <= 0:
@@ -1508,6 +1537,7 @@ class Bot:
                 self.state = dict(self.committed)
                 self.log(f"Notes step failed: {str(exc)[:300]}")
                 notes_note = f"skipped this turn ({journal_reason(exc)})"
+                self.outcome("weekly", exc)
             if notes_note:
                 note += f" Release notes: {notes_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
@@ -1526,34 +1556,41 @@ class Bot:
         pass `next_run_ns`, the scheduled turn's time: it stays when it was, and
         Open Agents is told so. Otherwise the next run is one interval from now.
         """
+        self.refusal = None
         ci = self.check_in()
         if not ci.get("ok"):
-            self.log(f"Not checked in: {ci.get('message', '')}")
+            message = str(ci.get("message", ""))
+            self.log(f"Not checked in: {message}")
+            self.refusal = (PAUSED if "paused" in message else
+                            CallError(f"agentCheckIn refused: {message}", safe="agentCheckIn refused"))
             return NOT_LINKED_SLEEP_S
         spec = first(ci.get("spec", [])) or {}
         interval = parse_schedule(spec.get("schedule", ""))
         if spec.get("paused"):
             self.log("Paused in Open Agents; sleeping.")
+            self.refusal = PAUSED
             return min(interval, 900)
         begin = self.call(OPEN_AGENTS, "agentBeginTurn")
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
+            self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
+                                     safe="Open Agents declined the turn")
             return interval
         # Mentions not answered are committed only once the turn is journaled: if
         # journaling fails, the next turn sees them again. A failure rolls back
         # to the state on disk, which already holds every reply that went out.
         try:
+            turn_failure: Exception | None = None
             try:
                 note = self.turn()
                 kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
-                self.trouble_over("turn")
             except Exception as exc:  # report, never crash the loop
                 self.state = dict(self.committed)
                 # Full detail in the runner's own log; the journal gets no response data.
                 self.log(f"Turn failed: {str(exc)[:300]}")
                 note = f"turn failed: {journal_reason(exc)}"
                 kind = "error"
-                self.trouble("turn", exc)
+                turn_failure = exc
             # Who asked for which action, by member id, until a row records it:
             # kept on disk with each instruction's effect, so a failed turn or a
             # refused row still gets it journaled next time. Never the message text.
@@ -1564,7 +1601,8 @@ class Bot:
             try:
                 appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
                 if not appended.get("ok"):
-                    raise CallError(f"journalAppend refused: {appended.get('message', '')}")
+                    raise CallError(f"journalAppend refused: {appended.get('message', '')}",
+                                    safe="journalAppend refused")
             except Exception:
                 self.state = dict(self.committed)
                 raise
@@ -1575,6 +1613,8 @@ class Bot:
                 else:
                     self.state.pop("unjournaled", None)
             self.save_state()
+            # Journaled and saved: now the turn's failures may be counted (and saved) too.
+            self.count_outcomes(turn_failure)
             if heartbeat:
                 beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
                 if not beat.get("ok"):
@@ -1649,7 +1689,10 @@ class Bot:
                         self.iteration(heartbeat=False, next_run_ns=due_ns)
                     failures = 0
                     backoff = None
-                    self.trouble_over("loop")
+                    if isinstance(self.refusal, CallError):
+                        self.trouble("loop", self.refusal)  # Open Agents refused: no turn was taken
+                    elif self.refusal is None:
+                        self.trouble_over("loop")
                 except Exception as exc:  # a transient failure must not stop the runner
                     failures += 1
                     backoff = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)

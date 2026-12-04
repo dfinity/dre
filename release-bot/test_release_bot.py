@@ -794,7 +794,8 @@ class ReplyTest(unittest.TestCase):
         bot.run(once=True)
         journal = [args for _, m, args in fake.calls if m == "journalAppend"][0]
         self.assertIn('"error"', journal)
-        self.assertIn("postMessage refused: rate limited", journal)
+        self.assertIn("postMessage refused", journal)
+        self.assertNotIn("rate limited", journal)  # the canister's words go to the runner's log only
         # MSG-1 went out and stays committed; MSG-2 is retried next turn.
         self.assertEqual(bot.state["mentionsSinceNs"], 1001)
         state = json.loads((self.dir / "state.json").read_text())
@@ -872,7 +873,7 @@ class ErrorAlertTest(unittest.TestCase):
             bot.trouble_over("turn")
         self.assertEqual(self.posts(fake), [])
 
-    def test_a_failing_weekly_step_is_counted_by_the_turn(self) -> None:
+    def test_a_failing_weekly_step_is_counted_once_the_turn_is_journaled(self) -> None:
         def broken() -> str:
             raise weekly.GitHubError("GitHub GET repos/dfinity/ic/pulls/1: HTTP 403", 403)
 
@@ -880,12 +881,72 @@ class ErrorAlertTest(unittest.TestCase):
             for _ in range(2):
                 bot, fake = self.bot()
                 bot.weekly_turn = broken  # type: ignore[method-assign]
-                bot.turn()
+                bot.iteration(heartbeat=False)
             self.assertIn("errors in the weekly release step", self.posts(fake)[0])
+            self.assertIn("GitHub GET repos/dfinity/ic/pulls/1: HTTP 403", self.posts(fake)[0])
+            methods = fake.methods()
+            self.assertLess(methods.index("journalAppend"), methods.index("postMessage"))  # journaled first
             bot, fake = self.bot()
             bot.weekly_turn = lambda: ""  # type: ignore[method-assign]
-            bot.turn()
+            bot.iteration(heartbeat=False)
             self.assertIn("Back to normal: the weekly release step", self.posts(fake)[0])
+
+    def test_base_and_notes_failures_count_for_the_weekly_step(self) -> None:
+        def broken(_w: dict[str, Any]) -> str:
+            raise weekly.GitHubError("GitHub PUT repos/dfinity/dre/pulls/2224/merge: HTTP 500", 500)
+
+        for step, flag in (("base_turn", "BASE"), ("notes_turn", "NOTES")):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            with mock.patch.object(release_bot, "THREAD", True), mock.patch.object(release_bot, "REPLY", True), \
+                    mock.patch.object(release_bot, flag, True):
+                for _ in range(2):
+                    bot, fake = self.bot()
+                    bot.weekly_turn = lambda: ""  # type: ignore[method-assign]
+                    setattr(bot, step, broken)
+                    bot.iteration(heartbeat=False)
+            posts = self.posts(fake)
+            self.assertEqual(len(posts), 1, step)  # the weekly step worked, but base or notes didn't: no recovery
+            self.assertIn("errors in the weekly release step", posts[0])
+            self.assertIn("HTTP 500", posts[0])
+
+    def test_an_unjournaled_turn_commits_nothing_even_after_a_failure(self) -> None:
+        mentions: list[dict[str, Any]] = [{"channelId": "CH-0465", "id": "MSG-9", "createdAt": 5000}]
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions)
+        self.answers[(OPEN_AGENTS, "journalAppend")] = {"ok": False, "message": "append refused"}
+        (self.dir / "state.json").write_text(json.dumps(
+            {"mentionsSinceNs": 1000, "errors": {"turn": {"count": 1, "since": "2026-12-04 10:00", "said": ""}}}))
+        bot, _ = self.bot()
+        bot.run(once=True)
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state["mentionsSinceNs"], 1000)  # the turn worked, but wasn't journaled
+        self.assertEqual(state["errors"]["turn"]["count"], 1)  # nor counted as working
+
+    def test_refusals_are_counted_but_a_pause_is_not(self) -> None:
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = {"ok": False, "message": "identity not active in the directory"}
+        for _ in range(2):
+            bot, fake = self.bot()
+            bot.run(once=True)
+        posts = self.posts(fake)
+        self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", posts[0])
+        self.assertIn("the last one: agentCheckIn refused.", posts[0])
+        self.assertNotIn("identity not active", posts[0])
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = {"ok": False, "message": "paused by operator"}
+        bot, fake = self.bot()
+        bot.run(once=True)
+        self.assertEqual(self.posts(fake), [])  # paused: neither trouble nor back to normal
+        self.assertEqual(bot.state["errors"]["loop"]["count"], 2)
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = LINKED
+        self.answers[(OPEN_AGENTS, "agentBeginTurn")] = {"ok": False, "message": "a run is still open"}
+        bot, fake = self.bot()
+        bot.run(once=True)
+        self.assertEqual(bot.state["errors"]["loop"]["count"], 3)  # a declined turn is no recovery either
+
+    def test_refusal_words_never_reach_the_channel(self) -> None:
+        self.assertEqual(release_bot.error_reason(CallError("postMessage refused: card 4111 declined")),
+                         "postMessage refused")
+        self.assertEqual(release_bot.error_reason(CallError("x: y", safe="listMentions failed (dfx exited 1)")),
+                         "listMentions failed (dfx exited 1)")
+        self.assertEqual(release_bot.error_reason(ValueError("anything")), "ValueError")
 
     def test_a_failing_check_in_is_counted_by_the_loop(self) -> None:
         def down(_args: str) -> Any:
