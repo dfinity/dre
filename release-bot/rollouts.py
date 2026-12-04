@@ -18,7 +18,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 # In-cluster: the dashboard's service in dm1-dre1. People open the ingress instead.
 API = os.environ.get("RELEASE_BOT_ROLLOUT_DASHBOARD",
@@ -31,6 +31,11 @@ HOLD_SAY_S = 20 * 60
 STARTED_SAY_S = 6 * 3600
 # Rollouts older than this are ignored altogether.
 MAX_AGE_S = 21 * 86400
+# A page alert on a subnet the rollout already upgraded, started after that upgrade, firing this
+# long: the rollout is paused (Bot.pause_turn).
+PAUSE_AFTER_S = 10 * 60
+# The alerts Airflow's rollout gate ignores (WaitUntilNoAlertsOnSubnet in dre-airflow).
+GATE_IGNORES = ("PrometheusTargetMissing", "IC_Subnet_HttpRequest_ResponseTooSlow", "ICCloudEngineSubnetInhibitor")
 
 
 class Unavailable(Exception):
@@ -184,3 +189,44 @@ def events(rollouts: list[dict[str, Any]], seen: dict[str, Any], now: dt.datetim
         out.extend(fresh)
         record[name] = {"state": state, "held": held, "said": (said + [k for k, _ in fresh])[-50:]}
     return out, record
+
+
+def upgraded(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, tuple[dict[str, Any], int, dt.datetime]]:
+    """Subnets an active rollout has already upgraded: {subnet id: (rollout, batch, when the batch started)}."""
+    out: dict[str, tuple[dict[str, Any], int, dt.datetime]] = {}
+    for r in recent(rollouts, now):
+        if r.get("state") in ACTIVE_SKIP:
+            continue
+        for n, b in batches(r):
+            started = when(b.get("actual_start_time"))
+            for s in b.get("subnets") or []:
+                if started and s.get("state") == "complete":
+                    out[str(s.get("subnet_id", ""))] = (r, n, started)
+    return out
+
+
+def pause_reason(rollouts: list[dict[str, Any]], alerts: Sequence[tuple[str, str, float]],
+                 now: dt.datetime) -> tuple[str, str, str] | None:
+    """Why to pause the rollout now, if at all: (key, why, Airflow link).
+
+    `alerts` are the page alerts firing on IC mainnet, as (alert name, subnet id, seconds
+    active), those the gate ignores left out. A reason is one on a subnet the active rollout
+    already upgraded, that started after its batch started (an alert older than the upgrade,
+    like a subnet stalled for weeks, isn't the release's) and has been active PAUSE_AFTER_S.
+    The oldest such alert wins.
+    """
+    done = upgraded(rollouts, now)
+    found = []
+    for name, sid, active_s in alerts:
+        if sid not in done or name in GATE_IGNORES:
+            continue
+        r, n, started = done[sid]
+        since = now - dt.timedelta(seconds=active_s)
+        if since > started and active_s >= PAUSE_AFTER_S:
+            found.append((active_s, name, sid, r, n))
+    if not found:
+        return None
+    active_s, name, sid, r, n = max(found, key=lambda f: f[0])
+    why = (f"{name} has been firing for {int(active_s // 60)} minutes on subnet {sid[:5]}, which the rollout "
+           f"of {r['name']} upgraded in batch {n}; it started after that upgrade.")
+    return f"pause:{r['name']}:{sid}:{name}", why, str(r.get("display_url") or PAGE)

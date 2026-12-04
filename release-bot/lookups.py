@@ -337,6 +337,22 @@ class Lookups:
     def alert_key(m: dict[str, Any]) -> tuple[str, str, str]:
         return str(m.get("alertname")), str(m.get("ic_subnet", "")), str(m.get("ic_node", ""))
 
+    def page_alerts(self) -> list[tuple[str, str, float]]:
+        """Page alerts firing on IC mainnet, the gate's ignored ones aside: (name, subnet id, seconds active)."""
+        ignored = "|".join(rollouts.GATE_IGNORES)
+        where = f'severity="page", alertname!~"{ignored}"'
+        firing = {self.alert_key(r.get("metric") or {})[:2] for r in self.promql(f'ALERTS{{alertstate="firing", {where}}}')}
+        out = []
+        for r in self.promql(f"time() - ALERTS_FOR_STATE{{{where}}}"):
+            name, sid, _ = self.alert_key(r.get("metric") or {})
+            try:
+                seconds = float((r.get("value") or [0, 0])[1])
+            except (TypeError, ValueError):
+                continue
+            if (name, sid) in firing and sid:
+                out.append((name, sid, seconds))
+        return out
+
     def gate_alerts(self, subnet_id: str) -> list[str]:
         """The alerts holding `subnet_id` in the rollout, by the gate's own query: their names."""
         if not SUBNET_RE.match(subnet_id):
