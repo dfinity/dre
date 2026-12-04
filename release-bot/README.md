@@ -74,7 +74,13 @@ With `RELEASE_BOT_ROLLOUTS=1` the bot watches the IC OS rollouts that Airflow ru
 - a subnet in error, and the rollout turning `problem` or `failed`: with the Airflow link, for DRE to look at;
 - the rollout finishing.
 
-It looks at the dashboard at most once a minute between turns (reads only) and takes a turn only when there's something to say. It can't pause a rollout: that needs an Airflow API user. A rollout it first sees days after it started isn't announced.
+It looks at the dashboard at most once a minute between turns (reads only) and takes a turn only when there's something to say. A rollout it first sees days after it started isn't announced.
+
+### Pausing the rollout
+
+The rollout's own gate holds a subnet while page alerts fire on it right after its upgrade. The bot covers what comes later: a page alert (the gate's ignored ones aside) on a subnet the active rollout has already upgraded, that started after that subnet's batch started and has fired for 10 minutes. Then the bot pauses `rollout_ic_os_to_mainnet_subnets` in Airflow (`airflow.py`) and says why in `#eng-release`: a running task finishes, nothing new starts, and a DRE member resumes the DAG in Airflow. An alert older than the upgrade (a subnet stalled for weeks) never pauses it, and each alert on a subnet acts once.
+
+It needs `RELEASE_BOT_PAUSE=1` and an Airflow login in the file `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` (the `release-bot-airflow` secret). Airflow's API takes only login sessions, so the bot logs in the way the rollout dashboard does: the login page's CSRF token, the form, then the API with the session cookie. Without either, it still says the alert, and that it couldn't pause. The credentials are never logged or said.
 
 ## DRE's instructions
 
@@ -128,6 +134,9 @@ Environment variables:
 | `RELEASE_BOT_NOTES_HOUR_UTC` | `10` | the Friday hour (UTC) from which the notes PRs are merged |
 | `RELEASE_BOT_ROLLOUTS` | `0` | `1` says in `#eng-release` when a rollout starts, is held by alerts, fails or finishes |
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
+| `RELEASE_BOT_PAUSE` | `0` | `1` pauses the rollout on a new page alert on a subnet it upgraded (needs the credentials file) |
+| `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` | `/var/run/release-bot-airflow/credentials` | Airflow login: `user:password`, two lines, `username=`/`password=` lines, or JSON |
+| `RELEASE_BOT_AIRFLOW_URL` | `https://airflow.dm1-dre1.dfinity.network` | Airflow's webserver |
 | `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |
 | `RELEASE_BOT_IC_LOGS` | `https://elasticsearch.mainnet.dfinity.network` | IC node logs |
 | `RELEASE_BOT_LOOKUPS` | `1` | `0` answers DRE's instructions from the bot's facts alone, without lookups |

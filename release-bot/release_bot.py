@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
 
+import airflow
 import hook
 import lookups
 import notes
@@ -128,6 +129,9 @@ CHAT_RETRY_S = 3600
 # when a rollout starts, is held by alerts, fails or finishes, from the rollout dashboard.
 ROLLOUTS = os.environ.get("RELEASE_BOT_ROLLOUTS", "0") == "1"
 ROLLOUT_CHECK_S = 60  # between looks at the dashboard while waiting for news
+# Pausing the rollout (airflow.py, rollouts.pause_reason): off unless RELEASE_BOT_PAUSE=1, and only
+# with the Airflow credentials file. Without either, the bot says the alert and that it can't pause.
+PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -374,6 +378,8 @@ class Bot:
     refusal: CallError | str | None = None
     # When has_news last looked at the rollout dashboard (clock seconds).
     rollout_looked: float | None = None
+    # How Airflow is reached (airflow.Airflow's open_); tests pass their own.
+    airflow_open: Callable[..., Any] | None = None
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -747,15 +753,16 @@ class Bot:
         if ROLLOUTS and (self.rollout_looked is None or self.clock() - self.rollout_looked >= ROLLOUT_CHECK_S):
             self.rollout_looked = self.clock()
             try:
-                said, record = self.rollout_events()
-                if said:
-                    return True  # something to say about a rollout: the turn says it and keeps the record
+                data = rollouts.fetch(self.opener)
+                said, record = self.rollout_events(data)
+                if said or self.pause_check(data):
+                    return True  # something to say or do about a rollout: the turn does it and keeps the record
                 if record != (self.state.get("rollouts") or {}):
                     # Nothing to say yet, but keep what was seen (when a hold began, a rollout's state),
                     # or a hold's 20 minutes would start again at every look.
                     self.state["rollouts"] = record
                     self.save_state()
-            except rollouts.Unavailable:
+            except (rollouts.Unavailable, lookups.LookupFailed):
                 pass  # the next turn's own look counts it
         if not THREAD:
             return False
@@ -1069,13 +1076,55 @@ class Bot:
             say_once("saidOpened", pr.url, release.registered_text(rc, t["sha"], pr.url))
         return f"{pr.state} {pr.url}"
 
-    def rollout_events(self) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    def rollout_events(self, data: list[dict[str, Any]]) -> tuple[list[tuple[str, str]], dict[str, Any]]:
         """What to say about the rollouts now, and the record that goes with it (reads only)."""
-        return rollouts.events(rollouts.fetch(self.opener), dict(self.state.get("rollouts") or {}), self.now())
+        return rollouts.events(data, dict(self.state.get("rollouts") or {}), self.now())
+
+    def pause_check(self, data: list[dict[str, Any]]) -> tuple[str, str, str] | None:
+        """A reason to pause the rollout not acted on yet (rollouts.pause_reason). Reads only."""
+        if not rollouts.upgraded(data, self.now()):
+            return None  # no active rollout has upgraded anything: no alert to read
+        look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
+        reason = rollouts.pause_reason(data, look.page_alerts(), self.now())
+        if reason is None or reason[0] in (self.state.get("pauses") or []):
+            return None
+        return reason
+
+    def pause_turn(self, data: list[dict[str, Any]]) -> str:
+        """Pause the rollout for a new alert on an upgraded subnet, and say so; once per alert and subnet."""
+        reason = self.pause_check(data)
+        if reason is None:
+            return ""
+        key, why, link = reason
+        self.state["pauses"] = [*(self.state.get("pauses") or []), key][-50:]
+        self.save_state()  # recorded before it is acted on: never paused twice for one alert
+        creds = airflow.read_credentials()
+        if not PAUSE or creds is None:
+            cant = "pausing is switched off" if not PAUSE else "I have no Airflow access yet"
+            self.alert(f"{why} I can't pause the rollout myself ({cant}); DRE please take a look: {link}")
+            return "alert said, not paused"
+        dag_page = f"{airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid"
+        try:
+            af = airflow.Airflow(*creds, open_=self.airflow_open)
+            if af.dag().get("is_paused"):
+                self.alert(f"{why} The rollout is already paused in Airflow: {dag_page}")
+                return "already paused"
+            if af.pause():
+                self.alert(f"{why} I paused the rollout: nothing new starts until DRE resumes it in Airflow "
+                           f"({dag_page}). A proposal already submitted can still be adopted and executed.")
+                return "paused"
+            self.alert(f"{why} I tried to pause the rollout, but Airflow didn't confirm it. DRE please pause it: {dag_page}")
+            return "pause not confirmed"
+        except airflow.AirflowError as exc:
+            self.log(f"Pause failed: {exc}")
+            self.alert(f"{why} I tried to pause the rollout, but it failed ({exc}). DRE please pause it: {dag_page}")
+            return "pause failed"
 
     def rollout_turn(self) -> str:
-        """Say what changed in the rollouts, each thing once, as messages of their own in RELEASE_CHANNEL."""
-        said, record = self.rollout_events()
+        """Say what changed in the rollouts, each thing once, as messages of their own in RELEASE_CHANNEL,
+        and pause the rollout when a new alert fires on a subnet it upgraded."""
+        data = rollouts.fetch(self.opener)
+        said, record = self.rollout_events(data)
         self.state["rollouts"] = record
         self.save_state()  # recorded before it is said: at worst it's never said, never twice
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
@@ -1087,7 +1136,15 @@ class Bot:
                 except (lookups.LookupFailed, ValueError) as exc:
                     self.log(f"Gate alerts not read: {exc}")
             self.alert(text)
-        return f"{len(said)} said" if said else ""
+        notes = [f"{len(said)} said"] if said else []
+        try:
+            paused = self.pause_turn(data)
+        except lookups.LookupFailed as exc:  # the alerts couldn't be read: try again next turn
+            self.log(f"Pause check failed: {exc}")
+            paused = f"pause check skipped ({exc})"
+        if paused:
+            notes.append(paused)
+        return "; ".join(notes)
 
     def notes_window_open(self, w: dict[str, Any]) -> bool:
         """From Friday at NOTES_HOUR_UTC until base's window closes (Sunday 18:00 UTC)."""

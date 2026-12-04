@@ -342,6 +342,23 @@ class Lookups:
         """An alert's identity: all its labels but the series name and its state (ALERTS_FOR_STATE has neither)."""
         return frozenset((str(k), str(v)) for k, v in m.items() if k not in ("__name__", "alertstate"))
 
+    def page_alerts(self) -> list[tuple[str, str, float]]:
+        """Page alerts firing on IC mainnet, the gate's ignored ones aside: (name, subnet id, seconds active)."""
+        ignored = "|".join(rollouts.GATE_IGNORES)
+        where = f'severity="page", alertname!~"{ignored}"'
+        firing = {self.alert_key(r.get("metric") or {}) for r in self.promql(f'ALERTS{{alertstate="firing", {where}}}')}
+        out = []
+        for r in self.promql(f"time() - ALERTS_FOR_STATE{{{where}}}"):
+            m = r.get("metric") or {}
+            sid = str(m.get("ic_subnet", ""))
+            try:
+                seconds = float((r.get("value") or [0, 0])[1])
+            except (TypeError, ValueError):
+                continue
+            if self.alert_key(m) in firing and sid:  # firing, not pending: matched on all its labels
+                out.append((str(m.get("alertname")), sid, seconds))
+        return out
+
     def gate_alerts(self, subnet_id: str) -> list[str]:
         """The alerts holding `subnet_id` in the rollout, by the gate's own query: their names."""
         if not SUBNET_RE.match(subnet_id):
