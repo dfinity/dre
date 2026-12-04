@@ -124,6 +124,19 @@ class PauseReasonTest(unittest.TestCase):
                               "rollout of rc--2026-12-03_11-52 upgraded in batch 1; it started after that upgrade.")
         self.assertIn("airflow.dm1-dre1", link)
 
+    def test_a_new_alert_counts_while_an_old_one_keeps_firing(self) -> None:
+        r = upgraded_rollout()
+        r["batches"]["2"]["actual_start_time"] = "2026-12-07T09:30:00Z"
+        r["batches"]["2"]["subnets"] = [subnet(SHEFU, "complete"), subnet(NNS)]
+        alerts = [("IC_Subnet_SlowFinalization", IO67A, 50 * 60), ("IC_Subnet_Stalled", SHEFU, 15 * 60)]
+        first = rollouts.pause_reason([r], alerts, MONDAY_10)
+        assert first is not None
+        self.assertIn(IO67A, first[0])  # the oldest
+        second = rollouts.pause_reason([r], alerts, MONDAY_10, {first[0]})
+        assert second is not None
+        self.assertEqual(second[0], f"pause:rc--2026-12-03_11-52:{SHEFU}:IC_Subnet_Stalled")
+        self.assertIsNone(rollouts.pause_reason([r], alerts, MONDAY_10, {first[0], second[0]}))
+
     def test_what_doesnt_pause(self) -> None:
         r = [upgraded_rollout()]
         for alerts in ([("IC_Subnet_Stalled", IO67A, 30 * 86400)],        # older than the upgrade

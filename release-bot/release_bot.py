@@ -1085,10 +1085,7 @@ class Bot:
         if not rollouts.upgraded(data, self.now()):
             return None  # no active rollout has upgraded anything: no alert to read
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
-        reason = rollouts.pause_reason(data, look.page_alerts(), self.now())
-        if reason is None or reason[0] in (self.state.get("pauses") or []):
-            return None
-        return reason
+        return rollouts.pause_reason(data, look.page_alerts(), self.now(), set(self.state.get("pauses") or []))
 
     def pause_turn(self, data: list[dict[str, Any]]) -> str:
         """Pause the rollout for a new alert on an upgraded subnet, and say so; once per alert and subnet."""

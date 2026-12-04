@@ -18,7 +18,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 # In-cluster: the dashboard's service in dm1-dre1. People open the ingress instead.
 API = os.environ.get("RELEASE_BOT_ROLLOUT_DASHBOARD",
@@ -207,14 +207,15 @@ def upgraded(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, tupl
 
 
 def pause_reason(rollouts: list[dict[str, Any]], alerts: Sequence[tuple[str, str, float]],
-                 now: dt.datetime) -> tuple[str, str, str] | None:
+                 now: dt.datetime, acted: Collection[str] = ()) -> tuple[str, str, str] | None:
     """Why to pause the rollout now, if at all: (key, why, Airflow link).
 
     `alerts` are the page alerts firing on IC mainnet, as (alert name, subnet id, seconds
     active), those the gate ignores left out. A reason is one on a subnet the active rollout
     already upgraded, that started after its batch started (an alert older than the upgrade,
     like a subnet stalled for weeks, isn't the release's) and has been active PAUSE_AFTER_S.
-    The oldest such alert wins.
+    The oldest such alert not in `acted` (keys already paused for or said) wins, so a new
+    alert still counts while an old one keeps firing after DRE resumed the rollout.
     """
     done = upgraded(rollouts, now)
     found = []
@@ -223,7 +224,7 @@ def pause_reason(rollouts: list[dict[str, Any]], alerts: Sequence[tuple[str, str
             continue
         r, n, started = done[sid]
         since = now - dt.timedelta(seconds=active_s)
-        if since > started and active_s >= PAUSE_AFTER_S:
+        if since > started and active_s >= PAUSE_AFTER_S and f"pause:{r['name']}:{sid}:{name}" not in acted:
             found.append((active_s, name, sid, r, n))
     if not found:
         return None
