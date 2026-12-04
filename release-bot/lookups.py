@@ -241,20 +241,39 @@ class Lookups:
         return {"proposals": rows, "no_proposal_found_for": missing,
                 "searched": f"the latest {limit} election proposals"}
 
+    def registered_rc(self, index_text: str) -> str:
+        """This week's release candidate as release-index.yaml lists it, as the notes step finds it.
+
+        DRE may cut another the same day and register that one; the bot's own
+        record can still name the morning's (with the base step off, say). So:
+        the first of the day's cuts that the index lists, else the recorded one.
+        """
+        if not self.rc:
+            raise ValueError("there's no release candidate for this week yet")
+        cuts: set[str] = set()
+        if DATE_RE.match(self.week):
+            day = dt.date.fromisoformat(self.week)
+            cuts = {c for c in self.github.rc_branches(day) if release.PLAIN_RC_RE.match(c)}
+        return next((c for c in sorted(cuts | {self.rc}) if release.registered(index_text, c)), self.rc)
+
+    def week_rc(self, args: dict[str, Any], index_text: str) -> str:
+        """The release candidate the AI named, else this week's registered one."""
+        return self.rc_of(args) if args.get("rc") else self.registered_rc(index_text)
+
     def release_index(self, args: dict[str, Any]) -> dict[str, Any]:
         text = release.read_index(self.github, "main")[0]
         out: dict[str, Any] = {"newest_listed": release.RC_NAME_RE.findall(text)[:3]}
-        rc = str(args.get("rc") or self.rc or "")
-        if rc:
-            rc = self.rc_of({"rc": rc})
+        if args.get("rc") or self.rc:
+            rc = self.week_rc(args, text)
             out["rc"] = rc
             out["listed"] = release.registered(text, rc)
             out["versions"] = entry_versions(text, rc)
         return out
 
     def release_notes(self, args: dict[str, Any]) -> dict[str, Any]:
-        rc = self.rc_of(args)
-        versions = notes.week_versions(release.read_index(self.github, "main")[0], rc)
+        text = release.read_index(self.github, "main")[0]
+        rc = self.week_rc(args, text)
+        versions = notes.week_versions(text, rc)
         if not versions:
             return {"rc": rc, "notes": [], "why": "it isn't in release-index.yaml on main yet, so no notes "
                                                   "are due yet"}

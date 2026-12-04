@@ -17,7 +17,7 @@ import lookups
 import release_bot
 import think
 from release_bot import EXPECTED_MEMBER, OPEN_AGENTS, OPEN_MESSAGING, Bot
-from test_base import OPERATOR, RC, TIP, WritingGitHub, ai, gh_for, run
+from test_base import OPERATOR, RC, RECUT, THU_REFS, TIP, WritingGitHub, ai, gh_for, run
 from test_notes import FEATURE, FRI_10, LISTED, PULLS_OPEN, add_pr, notes_pr
 from test_release_bot import FakeCanisters, loop_answers
 
@@ -129,6 +129,19 @@ class LookupsTest(unittest.TestCase):
              "pr": "https://github.com/dfinity/dre/pull/2304", "checks": "checks still running"},
             {"os": "HostOS", "version": TIP, "state": "no PR yet"},
         ])
+
+    def test_without_an_rc_the_registered_re_cut_is_looked_at(self) -> None:
+        # The bot's record still names the morning's cut, but DRE registered the re-cut.
+        gh = gh_for(run(), index=LISTED.replace(RC, RECUT), token="t")
+        gh.responses[PULLS_OPEN] = []
+        gh.responses[THU_REFS] = [{"ref": f"refs/heads/{r}"} for r in (RC, RC + "-enable-heap-limits", RECUT)]
+        out, failed = self.run_lookup("release_notes", {}, gh=gh)
+        self.assertFalse(failed, out)
+        self.assertEqual((out["rc"], len(out["notes"])), (RECUT, 3))
+        index, _ = self.run_lookup("release_index", {}, gh=gh)
+        self.assertEqual((index["rc"], index["listed"]), (RECUT, True))
+        named, _ = self.run_lookup("release_notes", {"rc": RC}, gh=gh)  # asked for by name: that one
+        self.assertEqual((named["rc"], named["notes"]), (RC, []))
 
     def test_no_notes_are_due_before_the_week_is_listed(self) -> None:
         gh = gh_for(run(), token="t")
@@ -283,11 +296,27 @@ class BotLookupsTest(BotHarness):
 
     def test_the_last_step_must_answer(self) -> None:
         self.script = [chat(use("tu", "release_testing"))]  # never answers
-        text = self.ask(self.bot(), "status?")
+        bot = self.bot()
+        text = self.ask(bot, "status?")
         self.assertEqual(len(self.requests), think.MAX_STEPS)
         self.assertEqual(self.requests[-1]["tool_choice"], {"type": "tool", "name": "answer"})
-        self.assertEqual(text, "from the facts")  # then one call from the facts
-        self.assertEqual(len(self.thoughts), 1)
+        self.assertEqual(text, release_bot.LIMIT_TEXT)
+        self.assertEqual(self.thoughts, [])  # no sixth call from the facts
+        self.assertEqual([m for _, m, _ in self.fake.calls if m == "postMessage"], [])  # the AI did answer
+        self.assertIsNone(bot.chat_off_until)
+
+    def test_a_failed_last_call_is_not_followed_by_another(self) -> None:
+        spent = {"ok": False, "message": "daily call budget exhausted (200 calls)", "body": ""}
+        self.script = [chat(use(f"tu{i}", "release_testing")) for i in range(think.MAX_STEPS - 1)] + [spent]
+        self.assertEqual(self.ask(self.bot(), "status?"), release_bot.BUDGET_SPENT_TEXT)
+        self.assertEqual(len(self.requests), think.MAX_STEPS)
+        self.assertEqual(self.thoughts, [])
+
+    def test_an_early_failure_still_gets_an_answer_from_the_facts(self) -> None:
+        self.script = [chat(use("tu1", "release_testing")),
+                       {"ok": True, "message": "ok", "body": "not json"}]
+        self.assertEqual(self.ask(self.bot(), "status?"), "from the facts")
+        self.assertEqual((len(self.requests), len(self.thoughts)), (2, 1))
 
     def test_a_text_answer_is_read_like_agent_thinks(self) -> None:
         self.script = [{"ok": True, "message": "ok", "body": json.dumps(

@@ -93,6 +93,8 @@ NOTES_HOUR_UTC = int(os.environ.get("RELEASE_BOT_NOTES_HOUR_UTC", "10"))
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
+LIMIT_TEXT = ("I couldn't work that out within the lookups I may make for one message. Please ask "
+              "something narrower, or ask DRE.")
 BUDGET_SPENT_TEXT = ("I've used up today's AI budget, so I can't work out requests until it resets at "
                      "00:00 UTC. Please ask DRE meanwhile.")
 # Said once per UTC day, as a message of its own in RELEASE_CHANNEL, when the AI can't answer.
@@ -182,6 +184,10 @@ class CallError(Exception):
 
 class ChatRefused(CallError):
     """agentThinkChat refused the call, or answered in a shape the bot can't read."""
+
+
+class LimitReached(CallError):
+    """The AI used every call one message may take (think.MAX_STEPS) without answering."""
 
 
 def ai_trouble(exc: CallError) -> tuple[str, str]:
@@ -329,6 +335,8 @@ class Bot:
     chat_off_until: dt.datetime | None = None
     # The NNS proposal list's opener (lookups.py); tests pass their own.
     opener: Callable[..., Any] = urllib.request.urlopen
+    # AI calls made for the message being worked out (decide), against think.MAX_STEPS.
+    chat_calls: int = 0
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -766,19 +774,26 @@ class Bot:
 
         With lookups, the AI looks up what it needs first. If agentThinkChat
         refuses or the loop goes wrong, it answers in one agentThink call from
-        the facts alone; a refusal also keeps lookups off for CHAT_RETRY_S, so
-        a missing route doesn't cost a wasted call per message. Raises
-        CallError only if that answer fails too.
+        the facts alone, if the message has a call left; a refusal also keeps
+        lookups off for CHAT_RETRY_S, so a missing route doesn't cost a wasted
+        call per message. Never more than think.MAX_STEPS calls a message.
+        Raises CallError (LimitReached when the AI used them all without
+        answering) if there's no answer.
         """
         text = str(m.get("text", ""))
         facts = self.facts(w)
+        self.chat_calls = 0
         if LOOKUPS and (self.chat_off_until is None or self.now() >= self.chat_off_until):
             try:
                 return self.decide_with_lookups(text, facts, rules, w)
+            except LimitReached:
+                raise
             except CallError as exc:
                 self.log(f"Lookups unavailable, answering from the facts: {str(exc)[:300]}")
                 if isinstance(exc, ChatRefused):
                     self.chat_off_until = self.now() + dt.timedelta(seconds=CHAT_RETRY_S)
+                if self.chat_calls >= think.MAX_STEPS:
+                    raise  # the message's last call failed: no further one
         return think.parse_instruction(self.think(think.instruction_prompt(text, facts, rules)))
 
     def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
@@ -789,6 +804,7 @@ class Bot:
         messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
         for step in range(think.MAX_STEPS):
             final = step == think.MAX_STEPS - 1
+            self.chat_calls += 1  # counted before the call: a failed one may still be metered
             blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final))
             uses = [b for b in blocks if b.get("type") == "tool_use"]
             answer = next((u for u in uses if u.get("name") == think.ANSWER_TOOL["name"]), None)
@@ -811,7 +827,7 @@ class Bot:
                 results.append({"type": "tool_result", "tool_use_id": use.get("id"), "content": out,
                                 **({"is_error": True} if failed else {})})
             messages.append({"role": "user", "content": results})
-        raise CallError(f"no answer after {think.MAX_STEPS} AI calls", safe="the AI didn't answer")
+        raise LimitReached(f"no answer after {think.MAX_STEPS} AI calls", safe="the AI didn't answer")
 
     def base_window_open(self, w: dict[str, Any]) -> bool:
         """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
@@ -1267,6 +1283,8 @@ class Bot:
             choice = self.decide(m, w, rules)
         except CallError as exc:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
+            if isinstance(exc, LimitReached):
+                return LIMIT_TEXT  # the AI answered every call: nothing for the channel to hear
             return BUDGET_SPENT_TEXT if self.ai_unavailable(exc) == "budget" else THINK_FAILED_TEXT
         action = choice["action"]
         # Who asked for what, kept with the effect (instruction() saves both)
