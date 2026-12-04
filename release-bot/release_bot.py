@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,9 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
+# Bot.refusal while another run still holds the turn's lease: a pod stopped mid-turn leaves one,
+# and Open Agents expires it within 15 minutes. Not trouble either.
+CLAIMED = "claimed"
 HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
 HOOK_PORT = int(os.environ.get("RELEASE_BOT_HOOK_PORT", "8080"))
 STATE_FILE = Path(
@@ -1695,8 +1699,11 @@ class Bot:
         begin = self.call(OPEN_AGENTS, "agentBeginTurn")
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
-            self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
-                                     safe="Open Agents declined the turn")
+            if "already claimed" in str(begin.get("message", "")):
+                self.refusal = CLAIMED  # it expires by itself; see stop_on_sigterm for the cause
+            else:
+                self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
+                                         safe="Open Agents declined the turn")
             return interval
         # Mentions not answered are committed only once the turn is journaled: if
         # journaling fails, the next turn sees them again. A failure rolls back
@@ -1861,8 +1868,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.once:
         start_hook(bot)
+    stop_on_sigterm()
     bot.run(once=args.once)
     return 0
+
+
+def stop_on_sigterm() -> None:
+    """Exit cleanly when Kubernetes stops the pod.
+
+    By default SIGTERM ends Python at once, mid-turn, and the turn is never ended: Open Agents
+    then holds its lease for 15 minutes and refuses the next pod's turns. As SystemExit, the
+    signal unwinds through iteration's finally, which ends the turn (agentEndTurn) first.
+    """
+    def stop(_signum: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
 
 
 def start_hook(bot: Bot) -> None:

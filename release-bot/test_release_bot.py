@@ -959,6 +959,51 @@ class ErrorAlertTest(unittest.TestCase):
         self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", self.posts(fake)[0])
 
 
+class ShutdownTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a_stop_mid_turn_still_ends_the_turn(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        bot, fake, _ = make_bot(answers, self.dir)
+
+        def stopped() -> str:
+            raise SystemExit(0)  # what stop_on_sigterm raises when Kubernetes stops the pod
+
+        bot.turn = stopped  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit):
+            bot.iteration()
+        self.assertEqual(fake.methods()[-1], "agentEndTurn")  # the lease is released, not left 15 minutes
+
+    def test_sigterm_becomes_a_clean_exit(self) -> None:
+        import signal
+        before = signal.getsignal(signal.SIGTERM)
+        try:
+            release_bot.stop_on_sigterm()
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            with self.assertRaises(SystemExit):
+                handler(signal.SIGTERM, None)
+        finally:
+            signal.signal(signal.SIGTERM, before)
+
+    def test_a_turn_claimed_by_a_stopped_pod_is_no_trouble(self) -> None:
+        answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        answers[(OPEN_AGENTS, "agentBeginTurn")] = {"ok": False, "message": "turn already claimed (run #101 live for 0 min) "
+                                                    "- the lease releases on agentEndTurn or expires after 15 min"}
+        (self.dir / "state.json").write_text(json.dumps({"errors": {"loop": {"count": 1, "since": "2026-12-04 14:49", "said": "2026-12-04"}}}))
+        for _ in range(3):
+            bot, fake, _ = make_bot(answers, self.dir)
+            bot.run(once=True)
+            self.assertEqual(bot.refusal, release_bot.CLAIMED)
+            self.assertNotIn("postMessage", fake.methods())  # neither a new heads-up nor "back to normal"
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["errors"]["loop"]["count"], 1)
+
+
 class SetupTest(unittest.TestCase):
     def test_refuses_a_key_that_is_not_the_release_agent(self) -> None:
         answers = {(OPEN_TEAM, "myMember"): [{"memberId": "M-8000342", "kind": "employee"}]}
