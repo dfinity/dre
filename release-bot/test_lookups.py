@@ -257,7 +257,9 @@ class BotLookupsTest(BotHarness):
         self.assertEqual(self.thoughts, [])  # no single-shot call
         self.assertEqual(len(self.requests), 2)
         first, second = self.requests
-        self.assertEqual(first["tool_choice"], {"type": "any"})
+        # Claude Opus 5.5 refuses forced tool use (HTTP 400): the model picks, the prompt steers.
+        self.assertNotIn("tool_choice", first)
+        self.assertGreaterEqual(first["max_tokens"], 8000)  # its thinking counts toward the limit
         self.assertEqual({t["name"] for t in first["tools"]}, {t["name"] for t in lookups.TOOLS} | {"answer"})
         self.assertIn(f"Release candidate: {RC}.", first["system"])
         self.assertIn("have the proposals been submitted?", first["messages"][0]["content"])
@@ -269,6 +271,13 @@ class BotLookupsTest(BotHarness):
         self.assertIn('"number":145265', result["content"])
         self.assertNotIn("is_error", result)
         self.assertEqual(len(self.urls), 1)
+
+    def test_thinking_blocks_go_back_unchanged(self) -> None:
+        thinking = {"type": "thinking", "thinking": "", "signature": "c2lnbmVk"}
+        self.script = [chat(thinking, use("tu1", "release_testing")),
+                       chat(use("tu2", "answer", action="none", reply="green"))]
+        self.ask(self.bot(), "is testing green?")
+        self.assertEqual(self.requests[1]["messages"][1]["content"][0], thinking)
 
     def test_a_failed_lookup_is_marked_as_failed(self) -> None:
         self.script = [chat(use("tu1", "dre_pr", number="nope")),
@@ -299,7 +308,10 @@ class BotLookupsTest(BotHarness):
         bot = self.bot()
         text = self.ask(bot, "status?")
         self.assertEqual(len(self.requests), think.MAX_STEPS)
-        self.assertEqual(self.requests[-1]["tool_choice"], {"type": "tool", "name": "answer"})
+        self.assertNotIn("tool_choice", self.requests[-1])
+        last_user = self.requests[-1]["messages"][-1]["content"]
+        self.assertEqual(last_user[-1], {"type": "text", "text": think.LAST_STEP_TEXT})  # steered, not forced
+        self.assertNotIn(think.LAST_STEP_TEXT, json.dumps(self.requests[-2]))
         self.assertEqual(text, release_bot.LIMIT_TEXT)
         self.assertEqual(self.thoughts, [])  # no sixth call from the facts
         self.assertEqual([m for _, m, _ in self.fake.calls if m == "postMessage"], [])  # the AI did answer

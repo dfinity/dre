@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 import notes
 import release
+import rollouts
 import weekly
 
 # The ICP dashboard's public API: the NNS proposals, as the dashboard shows them.
@@ -94,6 +95,15 @@ TOOLS: list[dict[str, Any]] = [
         "input_schema": {"type": "object", "required": ["prs"], "properties": {
             "prs": {"type": "array", "items": {"type": "integer"}, "description": "PR numbers"},
             "rc": RC_PROPERTY}},
+    },
+    {
+        "name": "rollouts",
+        "description": "The latest IC OS rollouts that Airflow runs (from the rollout dashboard), newest first: "
+                       "state (preparing, waiting, upgrading_subnets, problem, complete, failed), the GuestOS "
+                       "revision, and each batch's planned time and its subnets by state (waiting, proposing, "
+                       "waiting_for_election, waiting_for_adoption, waiting_for_alerts_gone, complete, error). "
+                       "Use it for anything about the rollout: what's upgraded, what's next, what's stuck.",
+        "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "dre_pr",
@@ -189,11 +199,13 @@ class Lookups:
     """Runs the lookups the AI asks for, for one week (`rc`, `week`: its Thursday, YYYY-MM-DD)."""
 
     def __init__(self, github: weekly.GitHub, rc: str = "", week: str = "",
-                 opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+                 opener: Callable[..., Any] = urllib.request.urlopen,
+                 now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc)) -> None:
         self.github = github
         self.rc = rc
         self.week = week
         self.opener = opener
+        self.now = now
 
     def run(self, name: str, args: Any) -> tuple[str, bool]:
         """(result, failed). Never raises: a lookup that fails is reported to the AI as failed."""
@@ -317,6 +329,9 @@ class Lookups:
             except weekly.GitHubError:
                 answers.append(f"#{n}: couldn't check it on GitHub just now.")
         return {"rc": rc, "prs": answers}
+
+    def rollouts(self, args: dict[str, Any]) -> dict[str, Any]:
+        return {"rollouts": rollouts.summary(rollouts.fetch(self.opener), self.now())}
 
     def dre_pr(self, args: dict[str, Any]) -> dict[str, Any]:
         n = args.get("number")

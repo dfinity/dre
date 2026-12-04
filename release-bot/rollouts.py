@@ -1,0 +1,176 @@
+"""The IC OS rollouts, as the rollout dashboard shows them, and what to say about them.
+
+Airflow runs each week's rollout (rollout_ic_os_to_mainnet_subnets) from Sunday 18:00 UTC.
+The rollout dashboard in dm1-dre1 reads Airflow and serves each rollout's batches and the
+state of every subnet in them, with no credentials. The bot reads it to answer questions
+(lookups.py) and to say in #eng-release when a rollout starts, when a subnet is held by
+alerts after its upgrade, when one fails, and when the rollout finishes (Bot.rollout_turn).
+
+Reads only: the bot can't pause or change a rollout. The dashboard's comments are Airflow's
+own task lines ("Task batch_7.wait_until_start_time.0 in state Failed"), cut short.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import http.client
+import json
+import os
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+# In-cluster: the dashboard's service in dm1-dre1. People open the ingress instead.
+API = os.environ.get("RELEASE_BOT_ROLLOUT_DASHBOARD",
+                     "http://rollout-dashboard.rollout-dashboard.svc.cluster.local/api/v1/rollouts")
+PAGE = "https://rollout-dashboard.dm1-dre1.dfinity.network/"
+ACTIVE_SKIP = {"complete", "failed"}
+# A subnet still waiting for its alerts to clear this long after the bot first saw it is said.
+HOLD_SAY_S = 20 * 60
+# A rollout dispatched this recently, when the bot first sees it, is announced as started.
+STARTED_SAY_S = 6 * 3600
+# Rollouts older than this are ignored altogether.
+MAX_AGE_S = 21 * 86400
+
+
+class Unavailable(Exception):
+    """The dashboard couldn't be read. The message names how, never response text."""
+
+
+def fetch(opener: Callable[..., Any] = urllib.request.urlopen, url: str = API) -> list[dict[str, Any]]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                               "User-Agent": "dfinity-dre-release-bot"})
+    try:
+        with opener(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise Unavailable(f"rollout dashboard: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+        raise Unavailable(f"rollout dashboard: {type(exc).__name__}") from exc
+    if not isinstance(data, list):
+        raise Unavailable("rollout dashboard: not a list of rollouts")
+    return [r for r in data if isinstance(r, dict) and r.get("name")]
+
+
+def when(value: Any) -> dt.datetime | None:
+    try:
+        return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def short(when_: dt.datetime | None) -> str:
+    return f"{when_:%a %d %b %H:%M} UTC" if when_ else "?"
+
+
+def batches(rollout: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """The rollout's batches in order, numbered from 1 as Airflow names them (batch_1 …)."""
+    raw = rollout.get("batches") or {}
+    items = raw.items() if isinstance(raw, dict) else enumerate(raw)
+    out = []
+    for key, batch in items:
+        try:
+            out.append((int(key), batch))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda kb: kb[0])
+
+
+def subnets(rollout: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    return [(n, s) for n, b in batches(rollout) for s in (b.get("subnets") or []) if isinstance(s, dict)]
+
+
+def comment(subnet: dict[str, Any]) -> str:
+    return " ".join(str(subnet.get("comment", "")).split())[:120]
+
+
+def recent(rollouts: list[dict[str, Any]], now: dt.datetime) -> list[dict[str, Any]]:
+    out = []
+    for r in rollouts:
+        started = when(r.get("dispatch_time"))
+        if started and (now - started).total_seconds() <= MAX_AGE_S:
+            out.append(r)
+    return out
+
+
+def summary(rollouts: list[dict[str, Any]], now: dt.datetime, limit: int = 3) -> list[dict[str, Any]]:
+    """The latest rollouts for the AI: state, revision, and each batch's subnets by state."""
+    out = []
+    for r in recent(rollouts, now)[:limit]:
+        rows = []
+        for n, b in batches(r):
+            states: dict[str, list[str]] = {}
+            for s in b.get("subnets") or []:
+                states.setdefault(str(s.get("state")), []).append(str(s.get("subnet_id", ""))[:5])
+            row: dict[str, Any] = {"batch": n, "planned": short(when(b.get("planned_start_time"))), "subnets": states}
+            problems = [comment(s) for s in b.get("subnets") or [] if s.get("state") in ("error", "waiting_for_alerts_gone")]
+            if problems:
+                row["airflow"] = problems[0]
+            rows.append(row)
+        out.append({"name": r.get("name"), "state": r.get("state"),
+                    "guestos": str((r.get("conf") or {}).get("git_revision", ""))[:8],
+                    "dispatched": short(when(r.get("dispatch_time"))), "note": r.get("note"),
+                    "batches": rows, "airflow": r.get("display_url"), "dashboard": PAGE})
+    return out
+
+
+def events(rollouts: list[dict[str, Any]], seen: dict[str, Any], now: dt.datetime) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    """What to say about the rollouts since the bot last looked, and what it has seen now.
+
+    `seen` is the bot's record ({rollout name: {"state", "held": {subnet: since}, "said": [keys]}});
+    the result's record replaces it. Each event is (key, text), said once: on first sight a rollout
+    is only announced if it was dispatched within STARTED_SAY_S, and only a failure is said then.
+    """
+    out: list[tuple[str, str]] = []
+    record: dict[str, Any] = {}
+    for r in recent(rollouts, now):
+        name = str(r["name"])
+        state = str(r.get("state", ""))
+        rev = str((r.get("conf") or {}).get("git_revision", ""))[:8]
+        before = dict(seen.get(name) or {})
+        first = not before
+        said = list(before.get("said") or [])
+        held = dict(before.get("held") or {})
+        mine: list[tuple[str, str]] = []
+        subs = subnets(r)
+        if first and state not in ACTIVE_SKIP:
+            dispatched = when(r.get("dispatch_time"))
+            if dispatched and (now - dispatched).total_seconds() <= STARTED_SAY_S:
+                plan = batches(r)
+                start = when(plan[0][1].get("planned_start_time")) if plan else None
+                mine.append(("started", f"The rollout of {name} has started: GuestOS {rev} to {len(subs)} subnets in "
+                                        f"{len(plan)} batches, the first on {short(start)}. Dashboard: {PAGE}"))
+        if not first and state != before.get("state"):
+            if state == "complete":
+                mine.append(("complete", f"The rollout of {name} is complete: {len(subs)} subnets on GuestOS {rev}."))
+            elif state in ("failed", "problem"):
+                why = "failed or was stopped" if state == "failed" else "hit a problem Airflow is retrying"
+                mine.append((f"state:{state}", f"The rollout of {name} {why}. DRE please take a look: "
+                                               f"{r.get('display_url') or PAGE}"))
+        if state not in ACTIVE_SKIP or (not first and state == "failed"):
+            for n, s in subs:
+                sid = str(s.get("subnet_id", ""))
+                st = s.get("state")
+                if st == "error":
+                    mine.append((f"error:{sid}:{comment(s)}",
+                                 f"The rollout of {name} hit an error on subnet {sid[:5]} (batch {n}): {comment(s)}. "
+                                 f"DRE please take a look: {s.get('display_url') or r.get('display_url') or PAGE}"))
+                if st == "waiting_for_alerts_gone":
+                    since = when(held.get(sid)) or now
+                    held[sid] = since.isoformat()
+                    if (now - since).total_seconds() >= HOLD_SAY_S:
+                        mine.append((f"held:{sid}:{n}",
+                                     f"The rollout of {name} is held: subnet {sid[:5]} (batch {n}) was upgraded, but "
+                                     f"alerts on it haven't cleared for {int((now - since).total_seconds() // 60)} "
+                                     f"minutes, and the rollout waits for them. Airflow: "
+                                     f"{s.get('display_url') or r.get('display_url') or PAGE}"))
+                elif sid in held:
+                    if f"held:{sid}:{n}" in said and st == "complete":
+                        mine.append((f"cleared:{sid}:{n}", f"Subnet {sid[:5]} (batch {n}) of {name} is upgraded and "
+                                                           "its alerts have cleared; the rollout goes on."))
+                    held.pop(sid)
+        fresh = [(k, t) for k, t in mine if k not in said]
+        out.extend(fresh)
+        record[name] = {"state": state, "held": held, "said": (said + [k for k, _ in fresh])[-50:]}
+    return out, record
