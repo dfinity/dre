@@ -63,7 +63,8 @@ def request_of(args: str) -> dict[str, Any]:
     def unescape(m: re.Match[str]) -> str:
         return chr(int(m.group(2), 16)) if m.group(2) else escapes[m.group(1)]
 
-    return json.loads(re.sub(r'\\(\\|"|n|r|t|u\{([0-9a-fA-F]+)\})', unescape, inner))
+    request: dict[str, Any] = json.loads(re.sub(r'\\(\\|"|n|r|t|u\{([0-9a-fA-F]+)\})', unescape, inner))
+    return request
 
 
 def chat(*blocks: dict[str, Any]) -> dict[str, Any]:
