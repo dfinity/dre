@@ -183,8 +183,8 @@ class LookupsTest(unittest.TestCase):
         self.assertNotIn(think.ANSWER_TOOL["name"], names)
 
 
-class BotLookupsTest(unittest.TestCase):
-    """The bot works out a DRE instruction with lookups, through agentThinkChat."""
+class BotHarness(unittest.TestCase):
+    """A bot with a scripted agentThinkChat (self.script) and a fixed agentThink answer."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -222,7 +222,8 @@ class BotLookupsTest(unittest.TestCase):
     def bot(self, now: dt.datetime = FRI_10) -> Bot:
         gh = gh_for(run(), index=LISTED, token="t")
         gh.responses[PULLS_OPEN] = []
-        bot = Bot(call=FakeCanisters(self.answers), sleep=lambda _s: None, now_ns=lambda: 1_000,
+        self.fake = FakeCanisters(self.answers)
+        bot = Bot(call=self.fake, sleep=lambda _s: None, now_ns=lambda: 1_000,
                   log=lambda _m: None, state_file=self.dir / "state.json", github=gh, now=lambda: now,
                   opener=nns(ROWS, self.urls))
         bot.load_state()
@@ -230,6 +231,10 @@ class BotLookupsTest(unittest.TestCase):
 
     def ask(self, bot: Bot, text: str, mid: str = "MSG-9") -> str:
         return bot.instruction({"id": mid, "author": OPERATOR, "text": text}, bot.state["weekly"])
+
+
+class BotLookupsTest(BotHarness):
+    """The bot works out a DRE instruction with lookups, through agentThinkChat."""
 
     def test_the_ai_looks_up_the_proposals_before_answering(self) -> None:
         reply = "Yes: 145265 (GuestOS) and 145266 (HostOS) were submitted at 10:02 and 10:04 UTC and are open."
@@ -309,6 +314,55 @@ class BotLookupsTest(unittest.TestCase):
         with mock.patch.object(release_bot, "LOOKUPS", False):
             self.assertEqual(self.ask(self.bot(), "status?"), "from the facts")
         self.assertEqual(self.requests, [])
+
+
+class AiAlertTest(BotHarness):
+    """When the AI can't answer, the channel hears it once a day."""
+
+    def alerts(self) -> list[str]:
+        return [args for _, m, args in self.fake.calls if m == "postMessage"]
+
+    def test_a_spent_budget_is_said_once_a_day(self) -> None:
+        spent = {"ok": False, "message": "daily token budget exhausted (2000000 tokens)", "body": ""}
+        self.script = [spent]
+        self.answers[(OPEN_AGENTS, "agentThink")] = spent
+        bot = self.bot()
+        self.assertEqual(self.ask(bot, "status?", "MSG-1"), release_bot.BUDGET_SPENT_TEXT)
+        self.ask(bot, "status?", "MSG-2")
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("(daily token budget exhausted (2000000 tokens)). Until it resets at 00:00 UTC", self.alerts()[0])
+        self.assertIn('"CH-0465", "Heads-up', self.alerts()[0])
+        self.assertIn(', "", vec {}', self.alerts()[0])  # a message of its own, not a reply
+        bot.now = lambda: FRI_10 + dt.timedelta(days=1)
+        self.ask(bot, "status?", "MSG-3")
+        self.assertEqual(len(self.alerts()), 2)  # a new day, a new budget, a new heads-up
+
+    def test_other_trouble_is_said_once_a_day_too(self) -> None:
+        self.script = [{"ok": False, "message": "provider returned HTTP 529", "body": ""}]
+        self.answers[(OPEN_AGENTS, "agentThink")] = {"ok": False, "message": "provider returned HTTP 529", "body": ""}
+        bot = self.bot()
+        self.assertEqual(self.ask(bot, "status?", "MSG-1"), release_bot.THINK_FAILED_TEXT)
+        self.ask(bot, "status?", "MSG-2")
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("my AI isn't answering right now (the AI provider answered HTTP 529)", self.alerts()[0])
+
+    def test_no_alert_while_replies_are_off(self) -> None:
+        self.script = [{"ok": False, "message": "daily call budget exhausted (200 calls)", "body": ""}]
+        self.answers[(OPEN_AGENTS, "agentThink")] = self.script[0]
+        with mock.patch.object(release_bot, "REPLY", False):
+            self.ask(self.bot(), "status?")
+        self.assertEqual(self.alerts(), [])
+
+    def test_what_the_channel_is_told(self) -> None:
+        cases = {
+            "agentThink refused: daily call budget exhausted (200 calls)": ("budget", "daily call budget exhausted (200 calls)"),
+            "agentThink refused: paused by operator": ("down", "the Release Agent is paused in Open Agents"),
+            "agentThinkChat refused: no AI route configured — bind a class": ("down", "Open Agents has no AI route for me"),
+            "agentThink refused: provider returned HTTP 500": ("down", "the AI provider answered HTTP 500"),
+            "agentThink failed: dfx said something about a secret": ("down", "the AI call failed"),
+        }
+        for message, expected in cases.items():
+            self.assertEqual(release_bot.ai_trouble(release_bot.CallError(message)), expected, message)
 
 
 class NextStepsTest(unittest.TestCase):

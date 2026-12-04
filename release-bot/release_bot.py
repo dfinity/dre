@@ -93,6 +93,18 @@ NOTES_HOUR_UTC = int(os.environ.get("RELEASE_BOT_NOTES_HOUR_UTC", "10"))
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
+BUDGET_SPENT_TEXT = ("I've used up today's AI budget, so I can't work out requests until it resets at "
+                     "00:00 UTC. Please ask DRE meanwhile.")
+# Said once per UTC day, as a message of its own in RELEASE_CHANNEL, when the AI can't answer.
+AI_BUDGET_ALERT = ("Heads-up: I've used up today's AI budget in Open Agents ({detail}). Until it resets at "
+                   "00:00 UTC I can't work out requests here, and automatic steps that DRE's standing "
+                   "instructions must allow wait. Everything else carries on. DRE can raise the budget "
+                   "in Open Agents.")
+AI_DOWN_ALERT = ("Heads-up: my AI isn't answering right now ({detail}), so I can't work out requests here, "
+                 "and automatic steps that DRE's standing instructions must allow wait. Everything else "
+                 "carries on, and I'll keep trying. DRE can check the Release Agent in Open Agents.")
+BUDGET_RE = re.compile(r"daily (?:call|token) budget exhausted \([^)]*\)")
+HTTP_RE = re.compile(r"provider returned HTTP (\d{3})")
 # Read-only lookups before answering DRE (lookups.py): on unless RELEASE_BOT_LOOKUPS=0.
 # Off, or while agentThinkChat refuses, the AI answers from the facts alone.
 LOOKUPS = os.environ.get("RELEASE_BOT_LOOKUPS", "1") != "0"
@@ -170,6 +182,25 @@ class CallError(Exception):
 
 class ChatRefused(CallError):
     """agentThinkChat refused the call, or answered in a shape the bot can't read."""
+
+
+def ai_trouble(exc: CallError) -> tuple[str, str]:
+    """Why an AI call failed, for the channel: ("budget", Open Agents' words) or ("down", a fixed phrase).
+
+    Only Open Agents' own refusals are quoted, never a provider's response.
+    """
+    detail = str(exc)
+    spent = BUDGET_RE.search(detail)
+    if spent:
+        return "budget", spent.group(0)
+    if "paused by operator" in detail:
+        return "down", "the Release Agent is paused in Open Agents"
+    if "no AI route configured" in detail:
+        return "down", "Open Agents has no AI route for me"
+    http = HTTP_RE.search(detail)
+    if http:
+        return "down", f"the AI provider answered HTTP {http.group(1)}"
+    return "down", "the AI call failed"
 
 
 def journal_reason(exc: Exception) -> str:
@@ -708,6 +739,28 @@ class Bot:
                               safe="agentThinkChat answered in an unknown shape")
         return blocks
 
+    def ai_unavailable(self, exc: CallError) -> str:
+        """Say in RELEASE_CHANNEL, as a message of its own, that the AI can't answer, and why.
+
+        Once per UTC day for each kind of trouble (a spent budget, anything
+        else), as Open Agents' budgets reset at 00:00 UTC. Returns the kind.
+        """
+        kind, detail = ai_trouble(exc)
+        if not REPLY:
+            return kind
+        day = self.now().date().isoformat()
+        said = dict(self.state.get("aiAlerts") or {})
+        if said.get(kind) == day:
+            return kind
+        said[kind] = day
+        self.state["aiAlerts"] = said
+        self.save_state()  # recorded before it is said: at worst it's never said, never twice
+        try:
+            self.post((AI_BUDGET_ALERT if kind == "budget" else AI_DOWN_ALERT).format(detail=detail))
+        except CallError as post_exc:
+            self.log(f"AI alert not posted: {post_exc.safe}")
+        return kind
+
     def decide(self, m: dict[str, Any], w: dict[str, Any], rules: list[str]) -> dict[str, Any]:
         """What the AI makes of a DRE operator's message: think.parse_choice's checked action.
 
@@ -1038,6 +1091,7 @@ class Bot:
             except CallError as exc:
                 self.log(f"Standing instructions not checked: {str(exc)[:300]}")
                 allow, why = False, "I couldn't check DRE's standing instructions just now (AI unavailable)"
+                self.ai_unavailable(exc)
         b["ruleCheck"] = {"key": key, "at": self.now().isoformat(), "allow": allow, "why": why}
         return allow, why
 
@@ -1213,7 +1267,7 @@ class Bot:
             choice = self.decide(m, w, rules)
         except CallError as exc:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
-            return THINK_FAILED_TEXT
+            return BUDGET_SPENT_TEXT if self.ai_unavailable(exc) == "budget" else THINK_FAILED_TEXT
         action = choice["action"]
         # Who asked for what, kept with the effect (instruction() saves both)
         # until a journal row records it: see iteration().

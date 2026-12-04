@@ -490,10 +490,14 @@ class BotBaseTest(unittest.TestCase):
     def test_a_spent_ai_budget_gets_an_answer_not_a_loop(self) -> None:
         self.thread = [{"id": "MSG-1", "author": OPERATOR, "replyTo": "MSG-Q", "createdAt": 2,
                         "text": "@Release Agent status?", "mentions": [EXPECTED_MEMBER]}]
-        self.ai = {"ok": False, "message": "daily budget used up", "body": ""}
+        self.ai = {"ok": False, "message": "daily call budget exhausted (200 calls)", "body": ""}
         bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh_for(run(conclusion="failure")))
         bot.turn()
-        self.assertIn(release_bot.THINK_FAILED_TEXT + " (re MSG-1)", self.posts(fake)[0])
+        alert, reply = self.posts(fake)[:2]
+        # The channel hears it once, in a message of its own; the person gets an answer in the thread.
+        self.assertIn("used up today's AI budget in Open Agents (daily call budget exhausted (200 calls))", alert)
+        self.assertIn(', "", vec {}', alert)
+        self.assertIn(release_bot.BUDGET_SPENT_TEXT + " (re MSG-1)", reply)
         self.assertIn("MSG-1", self.base_answered())
 
     def base_answered(self) -> list[str]:
@@ -705,7 +709,9 @@ class BotBaseTest(unittest.TestCase):
         gh = gh_for(run(), token="t")
         bot, fake = self.bot(dt.datetime(2026, 12, 3, 11, 0, tzinfo=UTC), gh)
         self.assertIn("held by a standing instruction", bot.turn())
-        self.assertIn("AI unavailable", self.posts(fake)[0])
+        alert, held = self.posts(fake)[:2]
+        self.assertIn("my AI isn't answering right now (the AI call failed)", alert)
+        self.assertIn("AI unavailable", held)
         bot2, _ = self.bot(dt.datetime(2026, 12, 3, 11, 15, tzinfo=UTC), gh)
         bot2.turn()
         self.assertEqual(len(self.thoughts), 1)  # cached: no new call within the hour

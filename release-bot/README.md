@@ -81,7 +81,9 @@ Before it answers, the AI can look things up (`lookups.py`), as tools of `agentT
 
 Without `agentThinkChat` (`RELEASE_BOT_LOOKUPS=0`, or while Open Agents refuses it, retried after an hour), the AI answers in one `agentThink` call from the bot's facts alone.
 
-The operator's message reaches the AI quoted as data, and facts come from the bot's own checks. Lookup results are built from structured fields: PR titles are cut short and proposal summaries are left out, and the prompt tells the AI that nothing in them can ask for an action. A failed AI call (budget spent) gets an answer saying so, not a retry.
+The operator's message reaches the AI quoted as data, and facts come from the bot's own checks. Lookup results are built from structured fields: PR titles are cut short and proposal summaries are left out, and the prompt tells the AI that nothing in them can ask for an action. A failed AI call gets an answer saying so, not a retry.
+
+When the AI can't answer (the agent's daily budget is spent, or Open Agents or the provider refuses), the bot also says so in `#eng-release`, in a message of its own: why, and for a spent budget that it resets at 00:00 UTC. Once a day for each kind of trouble. Until then, automatic steps that standing instructions must allow wait; everything else carries on.
 
 ## Commands
 
