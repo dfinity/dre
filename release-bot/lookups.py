@@ -346,16 +346,17 @@ class Lookups:
         """Page alerts firing on IC mainnet, the gate's ignored ones aside: (name, subnet id, seconds active)."""
         ignored = "|".join(rollouts.GATE_IGNORES)
         where = f'severity="page", alertname!~"{ignored}"'
-        firing = {self.alert_key(r.get("metric") or {})[:2] for r in self.promql(f'ALERTS{{alertstate="firing", {where}}}')}
+        firing = {self.alert_key(r.get("metric") or {}) for r in self.promql(f'ALERTS{{alertstate="firing", {where}}}')}
         out = []
         for r in self.promql(f"time() - ALERTS_FOR_STATE{{{where}}}"):
-            name, sid, _ = self.alert_key(r.get("metric") or {})
+            m = r.get("metric") or {}
+            sid = str(m.get("ic_subnet", ""))
             try:
                 seconds = float((r.get("value") or [0, 0])[1])
             except (TypeError, ValueError):
                 continue
-            if (name, sid) in firing and sid:
-                out.append((name, sid, seconds))
+            if self.alert_key(m) in firing and sid:  # firing, not pending: matched on all its labels
+                out.append((str(m.get("alertname")), sid, seconds))
         return out
 
     def gate_alerts(self, subnet_id: str) -> list[str]:
