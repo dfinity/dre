@@ -312,7 +312,8 @@ class Lookups:
 
     def alerts(self, args: dict[str, Any]) -> dict[str, Any]:
         subnet = self.subnet_of(args)
-        where = 'severity=~"page|notify"' + (f', ic_subnet=~"{re.escape(subnet)}.*"' if subnet else "")
+        # SUBNET_RE allows only [a-z0-9-], none of which needs escaping in a PromQL string or regex.
+        where = 'severity=~"page|notify"' + (f', ic_subnet=~"{subnet}.*"' if subnet else "")
         firing = self.promql(f'ALERTS{{alertstate="firing", {where}}}')
         since = {self.alert_key(r["metric"]): r.get("value", [0, 0])[1]
                  for r in self.promql(f"time() - ALERTS_FOR_STATE{{{where}}}")}

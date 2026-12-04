@@ -156,7 +156,8 @@ def events(rollouts: list[dict[str, Any]], seen: dict[str, Any], now: dt.datetim
                 why = "failed or was stopped" if state == "failed" else "hit a problem Airflow is retrying"
                 mine.append((f"state:{state}", f"The rollout of {name} {why}. DRE please take a look: "
                                                f"{r.get('display_url') or PAGE}"))
-        if state not in ACTIVE_SKIP or (not first and state == "failed"):
+        # An active rollout, or one seen before it finished: a hold it had must still be closed.
+        if state not in ACTIVE_SKIP or not first:
             for n, s in subs:
                 sid = str(s.get("subnet_id", ""))
                 st = s.get("state")
@@ -175,8 +176,9 @@ def events(rollouts: list[dict[str, Any]], seen: dict[str, Any], now: dt.datetim
                                      f"{s.get('display_url') or r.get('display_url') or PAGE}"))
                 elif sid in held:
                     if f"held:{sid}:{n}" in said and st == "complete":
+                        goes_on = "" if state == "complete" else "; the rollout goes on"
                         mine.append((f"cleared:{sid}:{n}", f"Subnet {sid[:5]} (batch {n}) of {name} is upgraded and "
-                                                           "its alerts have cleared; the rollout goes on."))
+                                                           f"its alerts have cleared{goes_on}."))
                     held.pop(sid)
         fresh = [(k, t) for k, t in mine if k not in said]
         out.extend(fresh)

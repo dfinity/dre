@@ -85,6 +85,19 @@ class EventsTest(unittest.TestCase):
         self.assertEqual([k for k, _ in said], [f"cleared:{IO67A}:1"])
         self.assertEqual(seen["rc--2026-12-03_11-52"]["held"], {})
 
+    def test_a_hold_that_clears_as_the_rollout_completes_is_closed(self) -> None:
+        held = rollout("upgrading_subnets", b1=[subnet(IO67A, "waiting_for_alerts_gone")])
+        t0 = SUNDAY + dt.timedelta(days=1)
+        _, seen = rollouts.events([held], {}, t0)
+        said, seen = rollouts.events([held], seen, t0 + dt.timedelta(minutes=25))
+        self.assertEqual([k for k, _ in said], [f"held:{IO67A}:1"])
+        done = rollout("complete", b1=[subnet(IO67A, "complete")], b2=[subnet(SHEFU, "complete"), subnet(NNS, "complete")])
+        said, seen = rollouts.events([done], seen, t0 + dt.timedelta(minutes=30))
+        self.assertEqual([t for _, t in said], [
+            "The rollout of rc--2026-12-03_11-52 is complete: 3 subnets on GuestOS d3a3e2bb.",
+            f"Subnet io67a (batch 1) of rc--2026-12-03_11-52 is upgraded and its alerts have cleared."])
+        self.assertEqual(seen["rc--2026-12-03_11-52"]["held"], {})
+
     def test_a_short_hold_that_clears_is_never_said(self) -> None:
         t0 = SUNDAY + dt.timedelta(days=1)
         held = rollout("upgrading_subnets", b1=[subnet(IO67A, "waiting_for_alerts_gone")])
@@ -231,6 +244,20 @@ class BotRolloutTest(unittest.TestCase):
         self.assertIn("Alerts holding it: IC_Subnet_SlowFinalization.", posts[0])
         self.assertIn("ic_subnet%3D%22" + IO67A, gate[0])  # the gate's own query, for that subnet
         self.assertIn("severity%3D%22page%22", gate[0])
+
+    def test_a_hold_found_between_turns_keeps_its_clock(self) -> None:
+        self.data = [rollout("upgrading_subnets", dispatched=SUNDAY - dt.timedelta(days=1),
+                             b1=[subnet(IO67A, "waiting_for_alerts_gone")])]
+        bot, _ = self.bot()
+        self.assertFalse(bot.has_news())  # nothing to say yet, but the hold's start is kept
+        self.assertIn(IO67A, json.loads((self.dir / "state.json").read_text())["rollouts"]["rc--2026-12-03_11-52"]["held"])
+        for minutes in (5, 10, 15):
+            self.now += dt.timedelta(minutes=5)
+            self.clock += 300
+            self.assertFalse(bot.has_news())
+        self.now += dt.timedelta(minutes=6)
+        self.clock += 360
+        self.assertTrue(bot.has_news())  # 21 minutes after it was first seen, not 1
 
     def test_off_by_default(self) -> None:
         with mock.patch.object(release_bot, "ROLLOUTS", False):

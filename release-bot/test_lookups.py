@@ -141,6 +141,9 @@ class LookupsTest(unittest.TestCase):
             {"alert": "ApiBoundaryNodeDown", "severity": "notify", "network": "mercury", "node": "4fssn"}])  # pages first
         self.assertIn('ic_subnet=~"zkqpl.*"', seen[0])
         self.assertIn('alertstate="firing"', seen[0])
+        full = "zkqpl-tzsx4-ftcwe-sxt64-evyty-5teu4-xxncl-urvsg-vwk73-zlgwo-3ae"
+        self.run_lookup("alerts", {"subnet": full}, opener=opener)
+        self.assertIn(f'ic_subnet=~"{full}.*"', seen[-1])  # no backslashes: PromQL rejects "\-" in a string
         bad, failed = self.run_lookup("alerts", {"subnet": 'x"} or vector(1)'}, opener=opener)
         self.assertTrue(failed)  # nothing but a subnet id goes into the query
 

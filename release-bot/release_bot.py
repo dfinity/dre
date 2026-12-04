@@ -747,8 +747,14 @@ class Bot:
         if ROLLOUTS and (self.rollout_looked is None or self.clock() - self.rollout_looked >= ROLLOUT_CHECK_S):
             self.rollout_looked = self.clock()
             try:
-                if self.rollout_events()[0]:
-                    return True  # something to say about a rollout
+                said, record = self.rollout_events()
+                if said:
+                    return True  # something to say about a rollout: the turn says it and keeps the record
+                if record != (self.state.get("rollouts") or {}):
+                    # Nothing to say yet, but keep what was seen (when a hold began, a rollout's state),
+                    # or a hold's 20 minutes would start again at every look.
+                    self.state["rollouts"] = record
+                    self.save_state()
             except rollouts.Unavailable:
                 pass  # the next turn's own look counts it
         if not THREAD:
