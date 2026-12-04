@@ -67,13 +67,18 @@ class CredentialsTest(unittest.TestCase):
 
     def test_the_layouts_dre_may_use(self) -> None:
         for text in ("bot:s3cret\n", "bot\ns3cret\n", "username=bot\npassword=s3cret\n",
-                     json.dumps({"username": "bot", "password": "s3cret"}), "bot:s3cret:with:colons"):
+                     json.dumps({"username": "bot", "password": "s3cret"}), "bot:s3cret:with:colons",
+                     "https://bot:s3cret@airflow.dm1-dre1.dfinity.network/\n"):
             got = self.read(text)
             self.assertEqual(got[0] if got else None, "bot", text)
         self.assertEqual(self.read("bot:s3cret:with:colons"), ("bot", "s3cret:with:colons"))
+        # The rollout dashboard's airflow-url, percent-encoding undone.
+        self.assertEqual(self.read("https://rollout-dashboard:p%40ss%3Aw0rd@airflow.dm1-dre1.dfinity.network/"),
+                         ("rollout-dashboard", "p@ss:w0rd"))
 
     def test_nothing_usable_is_none(self) -> None:
-        for text in ("", "only-a-name", "a\nb\nc", json.dumps({"username": "bot"}), ":nopass"):
+        for text in ("", "only-a-name", "a\nb\nc", json.dumps({"username": "bot"}), ":nopass",
+                     "https://airflow.dm1-dre1.dfinity.network/"):
             self.assertIsNone(self.read(text), text)
         self.assertIsNone(airflow.read_credentials("/nonexistent/credentials"))
 

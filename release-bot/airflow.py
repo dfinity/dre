@@ -6,9 +6,10 @@ then the login form, then API calls with the session cookie. It reads a DAG and 
 nothing else. Pausing `rollout_ic_os_to_mainnet_subnets` lets a running task finish and starts
 nothing new; a DRE member resumes it in Airflow.
 
-The credentials come from a file DRE provides (the release-bot-airflow secret): one line
-"user:password", two lines (user, then password), "username=…"/"password=…" lines, or a JSON
-object with "username" and "password". They're never logged or said.
+The credentials come from a file (the release-bot-airflow secret, a copy of the rollout
+dashboard's login): a URL with them in it ("https://user:password@host/", as the dashboard
+keeps it), one line "user:password", two lines (user, then password), "username=…"/"password=…"
+lines, or a JSON object with "username" and "password". They're never logged or said.
 """
 
 from __future__ import annotations
@@ -37,9 +38,14 @@ class AirflowError(Exception):
 def read_credentials(path: str | None = None) -> tuple[str, str] | None:
     """(user, password) from DRE's file (CREDENTIALS_FILE unless `path`), or None when there is no usable file."""
     try:
-        raw = Path(path or CREDENTIALS_FILE).read_text().strip()
+        return parse_credentials(Path(path or CREDENTIALS_FILE).read_text())
     except OSError:
         return None
+
+
+def parse_credentials(text: str) -> tuple[str, str] | None:
+    """(user, password) from the credential file's text, in any of its layouts, or None."""
+    raw = text.strip()
     if not raw:
         return None
     try:
@@ -49,6 +55,11 @@ def read_credentials(path: str | None = None) -> tuple[str, str] | None:
         return None
     except ValueError:
         pass
+    if raw.startswith(("https://", "http://")):
+        url = urllib.parse.urlsplit(raw)
+        if url.username and url.password:
+            return urllib.parse.unquote(url.username), urllib.parse.unquote(url.password)
+        return None
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     pairs = dict(line.split("=", 1) for line in lines if "=" in line)
     keys = {k.strip().lower(): v.strip() for k, v in pairs.items()}
