@@ -211,6 +211,22 @@ class BotPauseTest(unittest.TestCase):
         self.assertEqual(self.posts(fake2), [])
         self.assertEqual([m for m, _, _ in self.airflow.calls].count("PATCH"), 1)
 
+    def test_every_alert_acted_on_is_kept_while_its_rollout_is_recent(self) -> None:
+        name = "rc--2026-12-03_11-52"
+        many = [f"pause:{name}:s{i:04d}-aaaaa:IC_Subnet_SlowFinalization" for i in range(60)]
+        old = "pause:manual__2026-10-01T09:00:00+00:00:io67a-x:IC_Subnet_Stalled"  # a rollout long gone
+        state = json.loads((self.dir / "state.json").read_text())
+        state["pauses"] = [*many, old]  # the first release's layout: one list
+        (self.dir / "state.json").write_text(json.dumps(state))
+        bot, fake = self.bot()
+        bot.iteration(heartbeat=False)
+        self.assertIn("I paused the rollout", self.posts(fake)[0])
+        pauses = json.loads((self.dir / "state.json").read_text())["pauses"]
+        self.assertEqual(list(pauses), [name])  # the old rollout's keys are gone
+        self.assertEqual(pauses[name][:60], many)  # all 60 kept, none evicted
+        self.assertEqual(pauses[name][60], f"pause:{name}:{IO67A}:IC_Subnet_SlowFinalization")
+        self.assertEqual(rollouts.pause_key_rollout(old), "manual__2026-10-01T09:00:00+00:00")
+
     def test_already_paused_by_dre(self) -> None:
         self.airflow = FakeAirflow(paused=True)
         bot, fake = self.bot()

@@ -206,6 +206,12 @@ def upgraded(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, tupl
     return out
 
 
+def pause_key_rollout(key: str) -> str:
+    """The rollout a pause key ("pause:<rollout>:<subnet>:<alert>") is about. Rollout names may hold
+    colons (manual__2026-11-25T11:07:06+00:00); subnet ids and alert names don't."""
+    return key.removeprefix("pause:").rsplit(":", 2)[0]
+
+
 def pause_reason(rollouts: list[dict[str, Any]], alerts: Sequence[tuple[str, str, float]],
                  now: dt.datetime, acted: Collection[str] = ()) -> tuple[str, str, str] | None:
     """Why to pause the rollout now, if at all: (key, why, Airflow link).
