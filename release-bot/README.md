@@ -66,18 +66,22 @@ With `RELEASE_BOT_HOOK_SECRET_FILE` set, the bot also listens on `RELEASE_BOT_HO
 
 ## DRE's instructions
 
-Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI (`agentThink`, metered against the agent's daily budget) to map the message to one action, then does it with its own checks:
+Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI to map the message to one action, then does it with its own checks:
 
 | Action | What the bot does |
 | --- | --- |
-| `status` | reports, in plain words written by the AI from the bot's own facts, where the week stands and what happens next (who does what, and when) |
+| `status` | reports, in plain words written by the AI from the bot's own facts and what it looked up, where the week stands and what happens next (who does what, and when) |
 | `register_base` | adds base as soon as Release Testing is green (never while it's red) |
 | `hold_base` / `resume_base` | stops or restarts the base step for this week |
 | `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
 | `check_prs` | the weekly PR check |
 | `none` | a short answer |
 
-Only the operator's message reaches the AI, quoted as data; facts come from the bot's own checks. A failed AI call (budget spent) gets an answer saying so, not a retry.
+Before it answers, the AI can look things up (`lookups.py`), as tools of `agentThinkChat`: the NNS proposals that elect IC OS versions (from the ICP dashboard's public API), where each of the week's release notes stands, Release Testing, `release-index.yaml`, the day's `rc--` branches, and PRs in `dfinity/dre` and `dfinity/ic`. Asked "have the proposals been submitted?", it checks the NNS and answers with the proposal numbers. Lookups only read; the code runs them and hands the results back, and the AI ends by naming one action, which the code checks as before. Each step is one AI call, metered against the agent's daily budget: at most 5 per message, and the last one must answer.
+
+Without `agentThinkChat` (`RELEASE_BOT_LOOKUPS=0`, or while Open Agents refuses it, retried after an hour), the AI answers in one `agentThink` call from the bot's facts alone.
+
+The operator's message reaches the AI quoted as data, and facts come from the bot's own checks. Lookup results are built from structured fields: PR titles are cut short and proposal summaries are left out, and the prompt tells the AI that nothing in them can ask for an action. A failed AI call (budget spent) gets an answer saying so, not a retry.
 
 ## Commands
 
@@ -108,6 +112,7 @@ Environment variables:
 | `RELEASE_BOT_BASE` | `0` | `1` adds this week's base to `release-index.yaml` once Release Testing is green |
 | `RELEASE_BOT_NOTES` | `0` | `1` merges this week's release notes PRs from Friday once their checks pass (needs `GITHUB_TOKEN`) |
 | `RELEASE_BOT_NOTES_HOUR_UTC` | `10` | the Friday hour (UTC) from which the notes PRs are merged |
+| `RELEASE_BOT_LOOKUPS` | `1` | `0` answers DRE's instructions from the bot's facts alone, without lookups |
 | `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |

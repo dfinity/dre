@@ -35,11 +35,13 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
 
 import hook
+import lookups
 import notes
 import release
 import think
@@ -91,6 +93,11 @@ NOTES_HOUR_UTC = int(os.environ.get("RELEASE_BOT_NOTES_HOUR_UTC", "10"))
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
+# Read-only lookups before answering DRE (lookups.py): on unless RELEASE_BOT_LOOKUPS=0.
+# Off, or while agentThinkChat refuses, the AI answers from the facts alone.
+LOOKUPS = os.environ.get("RELEASE_BOT_LOOKUPS", "1") != "0"
+# After agentThinkChat refuses (no route for it, say), answer from the facts this long.
+CHAT_RETRY_S = 3600
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
@@ -117,8 +124,12 @@ ALLOWED_METHODS = {
     (OPEN_MESSAGING, "listMessages"),
     # Only ever called by Bot.post: a message in RELEASE_CHANNEL, pinging no one.
     (OPEN_MESSAGING, "postMessage"),
-    # One metered AI call per DRE instruction, and per standing-instruction check (think.py).
+    # One metered AI call per standing-instruction check, and per DRE instruction
+    # when agentThinkChat isn't available (think.py).
     (OPEN_AGENTS, "agentThink"),
+    # Metered AI calls for a DRE instruction, with read-only lookups as tools
+    # (lookups.py): at most think.MAX_STEPS per message.
+    (OPEN_AGENTS, "agentThinkChat"),
 }
 
 DEFAULT_INTERVAL_S = 3600
@@ -155,6 +166,10 @@ class CallError(Exception):
     def __init__(self, message: str, safe: str | None = None) -> None:
         super().__init__(message)
         self.safe = safe if safe is not None else message
+
+
+class ChatRefused(CallError):
+    """agentThinkChat refused the call, or answered in a shape the bot can't read."""
 
 
 def journal_reason(exc: Exception) -> str:
@@ -279,6 +294,10 @@ class Bot:
     clock: Callable[[], float] = time.monotonic
     # Set by the webhook listener (hook.py) when a signed delivery arrives.
     wake: threading.Event = field(default_factory=threading.Event)
+    # Until when DRE's instructions are worked out without lookups (agentThinkChat refused).
+    chat_off_until: dt.datetime | None = None
+    # The NNS proposal list's opener (lookups.py); tests pass their own.
+    opener: Callable[..., Any] = urllib.request.urlopen
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -678,6 +697,69 @@ class Bot:
             raise CallError(f"agentThink refused: {res.get('message', '')}", safe="agentThink refused")
         return think.text_of(str(res.get("body", "")))
 
+    def think_chat(self, request: dict[str, Any]) -> list[dict[str, Any]]:
+        """One metered AI call with tools (think.chat_request). Returns the response's content blocks."""
+        res = self.call(OPEN_AGENTS, "agentThinkChat", f"({candid_text(json.dumps(request))})")
+        if not res.get("ok"):
+            raise ChatRefused(f"agentThinkChat refused: {res.get('message', '')}", safe="agentThinkChat refused")
+        blocks = think.content_blocks(str(res.get("body", "")))
+        if blocks is None:
+            raise ChatRefused("agentThinkChat's answer isn't an Anthropic Messages response",
+                              safe="agentThinkChat answered in an unknown shape")
+        return blocks
+
+    def decide(self, m: dict[str, Any], w: dict[str, Any], rules: list[str]) -> dict[str, Any]:
+        """What the AI makes of a DRE operator's message: think.parse_choice's checked action.
+
+        With lookups, the AI looks up what it needs first. If agentThinkChat
+        refuses or the loop goes wrong, it answers in one agentThink call from
+        the facts alone; a refusal also keeps lookups off for CHAT_RETRY_S, so
+        a missing route doesn't cost a wasted call per message. Raises
+        CallError only if that answer fails too.
+        """
+        text = str(m.get("text", ""))
+        facts = self.facts(w)
+        if LOOKUPS and (self.chat_off_until is None or self.now() >= self.chat_off_until):
+            try:
+                return self.decide_with_lookups(text, facts, rules, w)
+            except CallError as exc:
+                self.log(f"Lookups unavailable, answering from the facts: {str(exc)[:300]}")
+                if isinstance(exc, ChatRefused):
+                    self.chat_off_until = self.now() + dt.timedelta(seconds=CHAT_RETRY_S)
+        return think.parse_instruction(self.think(think.instruction_prompt(text, facts, rules)))
+
+    def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
+        """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
+        look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
+                               opener=self.opener)
+        system = think.system_prompt(facts, rules)
+        messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
+        for step in range(think.MAX_STEPS):
+            final = step == think.MAX_STEPS - 1
+            blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final))
+            uses = [b for b in blocks if b.get("type") == "tool_use"]
+            answer = next((u for u in uses if u.get("name") == think.ANSWER_TOOL["name"]), None)
+            if answer is not None:
+                return think.parse_choice(answer.get("input"))
+            if not uses:
+                # Text instead of a tool call: read an answer from it, as from agentThink.
+                return think.parse_instruction(think.blocks_text(blocks))
+            if final:
+                break
+            messages.append({"role": "assistant", "content": blocks})
+            results = []
+            for i, use in enumerate(uses):
+                name = str(use.get("name", ""))
+                if i < lookups.MAX_PER_STEP:
+                    out, failed = look.run(name, use.get("input"))
+                else:  # every request needs a result, but not every request is run
+                    out, failed = f"Not looked up: at most {lookups.MAX_PER_STEP} lookups at a time.", True
+                self.log(f"Lookup {weekly.plain(name, 40)}: {'failed' if failed else 'ok'}")
+                results.append({"type": "tool_result", "tool_use_id": use.get("id"), "content": out,
+                                **({"is_error": True} if failed else {})})
+            messages.append({"role": "user", "content": results})
+        raise CallError(f"no answer after {think.MAX_STEPS} AI calls", safe="the AI didn't answer")
+
     def base_window_open(self, w: dict[str, Any]) -> bool:
         """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
         if not (w.get("week") and w.get("rc") and w.get("root")):
@@ -923,8 +1005,12 @@ class Bot:
             say_once(f"merged:{pr.number}", pr.head_sha, notes.merged_text(pr))
             done.append(f"merged {pr.url}")
         open_now = {(p.version, p.os_kind) for p in prs}
+        merged_now = {(p.version, p.os_kind) for p in prs if p.url in (n.get("merged") or [])}
         missing = [f"{os_kind} {v[:8]}" for v, os_kind in wanted
                    if (v, os_kind) not in open_now and not notes.published(self.github, v, os_kind)]
+        # The week's notes not merged yet (open PRs, and those with no PR yet), for next_steps.
+        n["left"] = [f"{os_kind} {v[:8]}" for v, os_kind in wanted
+                     if (v, os_kind) in open_now - merged_now] + missing
         save()
         parts = done + [f"waiting: {', '.join(waiting)}"] * bool(waiting)
         parts += [f"no notes PR yet for {', '.join(missing)}"] * bool(missing)
@@ -996,7 +1082,13 @@ class Bot:
             else:
                 notes_line = ("Release notes PRs: no longer merged automatically (Sunday's 18:00 UTC cutoff "
                               "has passed); DRE merges any still open")
-            lines.append(notes_line + (f"; merged so far: {', '.join(merged_notes)}." if merged_notes else "."))
+            left = (w.get("notes") or {}).get("left")
+            if merged_notes and left == []:
+                notes_line += f"; all of this week's are merged: {', '.join(merged_notes)}"
+            elif merged_notes:
+                notes_line += f"; merged so far: {', '.join(merged_notes)}"
+                notes_line += f"; not merged yet: {', '.join(left)}" if left else ""
+            lines.append(notes_line + ".")
         lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
@@ -1026,10 +1118,16 @@ class Bot:
         if b.get("held") or b.get("stopped"):
             return "nothing from me until DRE says to resume: the week's base and release notes are on hold."
         if b.get("listed") or b.get("prMerged"):
+            left = (w.get("notes") or {}).get("left")
+            if merged_notes and left == []:
+                # Every note the week needs is merged: only the proposals and the vote are left.
+                return (f"all of this week's release notes are merged ({', '.join(merged_notes)}), and each "
+                        f"merge makes the release controller submit that version's proposal; {after}.")
             if merged_notes:
                 # Some merged, not necessarily all: the rest still follow the usual path.
+                rest = f"the rest ({', '.join(left)})" if left else "this week's other notes PRs"
                 return (f"the release controller submits the proposals for the notes merged so far "
-                        f"({', '.join(merged_notes)}); for this week's other notes PRs, {proposals}; {after}.")
+                        f"({', '.join(merged_notes)}); for {rest}, {proposals}; {after}.")
             return ("the release controller drafts the release notes and opens a PR for each "
                     f"(GuestOS for every version, HostOS for base); {proposals}; {after}.")
         if b.get("pr"):
@@ -1112,8 +1210,7 @@ class Bot:
             except weekly.GitHubError as exc:
                 self.log(f"Release Testing not checked: {str(exc)[:200]}")
         try:
-            choice = think.parse_instruction(self.think(
-                think.instruction_prompt(str(m.get("text", "")), self.facts(w), rules)))
+            choice = self.decide(m, w, rules)
         except CallError as exc:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
             return THINK_FAILED_TEXT

@@ -67,6 +67,9 @@ def loop_answers(access: dict[str, Any], mentions: list[dict[str, Any]] | None =
         (OPEN_MESSAGING, "listThread"): [],
         (OPEN_MESSAGING, "listMessages"): [],
         (OPEN_MESSAGING, "postMessage"): {"ok": True, "id": "MSG-REPLY", "message": ""},
+        # No route for AI calls with tools: instructions are answered from the facts
+        # alone (agentThink). The lookup tests (test_lookups.py) answer this one.
+        (OPEN_AGENTS, "agentThinkChat"): {"ok": False, "message": "no AI route configured", "body": ""},
     }
 
 
@@ -90,7 +93,7 @@ class HelpersTest(unittest.TestCase):
 class DfxTest(unittest.TestCase):
     def test_refuses_methods_outside_the_allowed_list(self) -> None:
         for canister, method in [(OPEN_MESSAGING, "deleteMessage"), (OPEN_TEAM, "proposeAgentGrant"),
-                                 (OPEN_AGENTS, "agentThinkChat")]:
+                                 (OPEN_AGENTS, "ai_chat")]:
             with mock.patch("subprocess.run") as run:
                 with self.assertRaises(CallError):
                     Dfx("release-bot").call(canister, method)
@@ -98,10 +101,11 @@ class DfxTest(unittest.TestCase):
 
     def test_allowed_list_has_no_governance_tools_or_chat_edits(self) -> None:
         methods = {m for _, m in ALLOWED_METHODS}
-        # Plain agentThink (text in, text out) for DRE's instructions; no tool-calling
-        # AI, no proposals or approvals, no edits to anyone's messages.
+        # Metered agentThink and agentThinkChat (whose tools are the bot's own read-only
+        # lookups); no other AI door, no proposals or approvals, no edits to anyone's messages.
         self.assertIn("agentThink", methods)
-        for forbidden in ("agentThinkChat", "proposeAction", "proposeAgentGrant", "approveAction",
+        self.assertIn("agentThinkChat", methods)
+        for forbidden in ("ai_chat", "ai_ask", "proposeAction", "proposeAgentGrant", "approveAction",
                           "deleteMessage", "editMessage", "joinChannel"):
             self.assertNotIn(forbidden, methods)
 

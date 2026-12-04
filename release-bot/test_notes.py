@@ -187,6 +187,7 @@ class BotNotesTest(unittest.TestCase):
         self.assertIn(f"I merged the GuestOS release notes for {TIP[:8]}", posts[0])
         self.assertIn(f"I merged the HostOS release notes for {TIP[:8]}", posts[1])
         self.assertIn(f"waiting: GuestOS {FEATURE[:8]} (checks running)", note)
+        self.assertIn(f"not merged yet: GuestOS {FEATURE[:8]}", bot.facts(bot.state["weekly"]))
         # Ten minutes later the feature build's checks passed; the merged ones are gone from the list.
         gh.responses[PULLS_OPEN] = []
         add_pr(gh, notes_pr(2304, FEATURE, "GuestOS"))
@@ -199,7 +200,7 @@ class BotNotesTest(unittest.TestCase):
         bot3.turn()
         self.assertEqual(self.merges(gh)[-1], "repos/dfinity/dre/pulls/2304/merge")
         self.assertEqual(len(self.posts(fake3)), 1)
-        self.assertIn("merged so far", bot3.facts(bot3.state["weekly"]))
+        self.assertIn("all of this week's are merged", bot3.facts(bot3.state["weekly"]))
 
     def test_a_failing_check_is_said_once_and_not_merged(self) -> None:
         gh = self.gh()
