@@ -124,6 +124,19 @@ class PauseReasonTest(unittest.TestCase):
                               "rollout of rc--2026-12-03_11-52 upgraded in batch 1; it started after that upgrade.")
         self.assertIn("airflow.dm1-dre1", link)
 
+    def test_a_new_alert_counts_while_an_old_one_keeps_firing(self) -> None:
+        r = upgraded_rollout()
+        r["batches"]["2"]["actual_start_time"] = "2026-12-07T09:30:00Z"
+        r["batches"]["2"]["subnets"] = [subnet(SHEFU, "complete"), subnet(NNS)]
+        alerts = [("IC_Subnet_SlowFinalization", IO67A, 50 * 60), ("IC_Subnet_Stalled", SHEFU, 15 * 60)]
+        first = rollouts.pause_reason([r], alerts, MONDAY_10)
+        assert first is not None
+        self.assertIn(IO67A, first[0])  # the oldest
+        second = rollouts.pause_reason([r], alerts, MONDAY_10, {first[0]})
+        assert second is not None
+        self.assertEqual(second[0], f"pause:rc--2026-12-03_11-52:{SHEFU}:IC_Subnet_Stalled")
+        self.assertIsNone(rollouts.pause_reason([r], alerts, MONDAY_10, {first[0], second[0]}))
+
     def test_what_doesnt_pause(self) -> None:
         r = [upgraded_rollout()]
         for alerts in ([("IC_Subnet_Stalled", IO67A, 30 * 86400)],        # older than the upgrade
@@ -197,6 +210,22 @@ class BotPauseTest(unittest.TestCase):
         bot2.iteration(heartbeat=False)
         self.assertEqual(self.posts(fake2), [])
         self.assertEqual([m for m, _, _ in self.airflow.calls].count("PATCH"), 1)
+
+    def test_every_alert_acted_on_is_kept_while_its_rollout_is_recent(self) -> None:
+        name = "rc--2026-12-03_11-52"
+        many = [f"pause:{name}:s{i:04d}-aaaaa:IC_Subnet_SlowFinalization" for i in range(60)]
+        old = "pause:manual__2026-10-01T09:00:00+00:00:io67a-x:IC_Subnet_Stalled"  # a rollout long gone
+        state = json.loads((self.dir / "state.json").read_text())
+        state["pauses"] = [*many, old]  # the first release's layout: one list
+        (self.dir / "state.json").write_text(json.dumps(state))
+        bot, fake = self.bot()
+        bot.iteration(heartbeat=False)
+        self.assertIn("I paused the rollout", self.posts(fake)[0])
+        pauses = json.loads((self.dir / "state.json").read_text())["pauses"]
+        self.assertEqual(list(pauses), [name])  # the old rollout's keys are gone
+        self.assertEqual(pauses[name][:60], many)  # all 60 kept, none evicted
+        self.assertEqual(pauses[name][60], f"pause:{name}:{IO67A}:IC_Subnet_SlowFinalization")
+        self.assertEqual(rollouts.pause_key_rollout(old), "manual__2026-10-01T09:00:00+00:00")
 
     def test_already_paused_by_dre(self) -> None:
         self.airflow = FakeAirflow(paused=True)

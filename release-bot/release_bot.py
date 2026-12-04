@@ -1085,10 +1085,18 @@ class Bot:
         if not rollouts.upgraded(data, self.now()):
             return None  # no active rollout has upgraded anything: no alert to read
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
-        reason = rollouts.pause_reason(data, look.page_alerts(), self.now())
-        if reason is None or reason[0] in (self.state.get("pauses") or []):
-            return None
-        return reason
+        acted = {key for keys in self.acted_pauses().values() for key in keys}
+        return rollouts.pause_reason(data, look.page_alerts(), self.now(), acted)
+
+    def acted_pauses(self) -> dict[str, list[str]]:
+        """The alerts already acted on, by rollout: {rollout name: ["pause:<rollout>:<subnet>:<alert>", …]}."""
+        raw = self.state.get("pauses") or {}
+        if isinstance(raw, list):  # the first release kept one list for every rollout
+            grouped: dict[str, list[str]] = {}
+            for key in raw:
+                grouped.setdefault(rollouts.pause_key_rollout(str(key)), []).append(str(key))
+            return grouped
+        return {str(name): [str(k) for k in keys] for name, keys in raw.items() if isinstance(keys, list)}
 
     def pause_turn(self, data: list[dict[str, Any]]) -> str:
         """Pause the rollout for a new alert on an upgraded subnet, and say so; once per alert and subnet."""
@@ -1096,7 +1104,12 @@ class Bot:
         if reason is None:
             return ""
         key, why, link = reason
-        self.state["pauses"] = [*(self.state.get("pauses") or []), key][-50:]
+        # Every alert acted on is kept while its rollout is recent, however many: one forgotten
+        # would be said again and could pause a rollout DRE resumed. Old rollouts' keys go.
+        acted = self.acted_pauses()
+        acted.setdefault(rollouts.pause_key_rollout(key), []).append(key)
+        recent = {str(r.get("name")) for r in rollouts.recent(data, self.now())}
+        self.state["pauses"] = {name: keys for name, keys in acted.items() if name in recent}
         self.save_state()  # recorded before it is acted on: never paused twice for one alert
         creds = airflow.read_credentials()
         if not PAUSE or creds is None:
