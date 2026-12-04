@@ -44,6 +44,7 @@ import hook
 import lookups
 import notes
 import release
+import rollouts
 import think
 import weekly
 
@@ -109,6 +110,7 @@ AI_DOWN_ALERT = ("Heads-up: my AI isn't answering right now ({detail}), so I can
 ERROR_ALERT_AFTER = 2  # failures in a row: a single blip stays quiet
 TROUBLE_WHAT = {
     "weekly": "the weekly release step (the thread, base and the release notes)",
+    "rollouts": "my rollout watch (the rollout dashboard)",
     "turn": "my regular turn",
     "loop": "my check-in with Open Agents",
 }
@@ -122,6 +124,10 @@ HTTP_RE = re.compile(r"provider returned HTTP (\d{3})")
 LOOKUPS = os.environ.get("RELEASE_BOT_LOOKUPS", "1") != "0"
 # After agentThinkChat refuses (no route for it, say), answer from the facts this long.
 CHAT_RETRY_S = 3600
+# The rollout watch (rollouts.py): off unless RELEASE_BOT_ROLLOUTS=1. Says in RELEASE_CHANNEL
+# when a rollout starts, is held by alerts, fails or finishes, from the rollout dashboard.
+ROLLOUTS = os.environ.get("RELEASE_BOT_ROLLOUTS", "0") == "1"
+ROLLOUT_CHECK_S = 60  # between looks at the dashboard while waiting for news
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -230,8 +236,8 @@ def journal_reason(exc: Exception) -> str:
 
 def error_reason(exc: Exception) -> str:
     """What the channel may hear about a failure: which call failed and how, never response text."""
-    if isinstance(exc, weekly.GitHubError):
-        return str(exc)[:200]  # written by weekly/release: method, path without its query, status or error type
+    if isinstance(exc, (weekly.GitHubError, rollouts.Unavailable)):
+        return str(exc)[:200]  # written by the code: method, path without its query, status or error type
     if isinstance(exc, CallError):
         if exc.sanitized:
             return exc.safe[:200]
@@ -366,6 +372,8 @@ class Bot:
     outcomes: dict[str, Exception | None] = field(default_factory=dict)
     # Why the last iteration took no turn: Open Agents' refusal, PAUSED, or None (it took one).
     refusal: CallError | str | None = None
+    # When has_news last looked at the rollout dashboard (clock seconds).
+    rollout_looked: float | None = None
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -736,6 +744,19 @@ class Bot:
         _, fresh = self.fetch_mentions()
         if any(r.get("channelId") == RELEASE_CHANNEL and is_person(r.get("author", "")) for r in fresh):
             return True
+        if ROLLOUTS and (self.rollout_looked is None or self.clock() - self.rollout_looked >= ROLLOUT_CHECK_S):
+            self.rollout_looked = self.clock()
+            try:
+                said, record = self.rollout_events()
+                if said:
+                    return True  # something to say about a rollout: the turn says it and keeps the record
+                if record != (self.state.get("rollouts") or {}):
+                    # Nothing to say yet, but keep what was seen (when a hold began, a rollout's state),
+                    # or a hold's 20 minutes would start again at every look.
+                    self.state["rollouts"] = record
+                    self.save_state()
+            except rollouts.Unavailable:
+                pass  # the next turn's own look counts it
         if not THREAD:
             return False
         w = self.state.get("weekly") or {}
@@ -878,7 +899,7 @@ class Bot:
     def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
         """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
         look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
-                               opener=self.opener)
+                               opener=self.opener, now=self.now)
         system = think.system_prompt(facts, rules)
         messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
         for step in range(think.MAX_STEPS):
@@ -890,8 +911,8 @@ class Bot:
             if answer is not None:
                 return think.parse_choice(answer.get("input"))
             if not uses:
-                # Text instead of a tool call: read an answer from it, as from agentThink.
-                return think.parse_instruction(think.blocks_text(blocks))
+                # Text instead of a tool call: a JSON action, or plain prose kept as the reply.
+                return think.parse_text_answer(think.blocks_text(blocks))
             if final:
                 break
             messages.append({"role": "assistant", "content": blocks})
@@ -1047,6 +1068,26 @@ class Bot:
         else:
             say_once("saidOpened", pr.url, release.registered_text(rc, t["sha"], pr.url))
         return f"{pr.state} {pr.url}"
+
+    def rollout_events(self) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+        """What to say about the rollouts now, and the record that goes with it (reads only)."""
+        return rollouts.events(rollouts.fetch(self.opener), dict(self.state.get("rollouts") or {}), self.now())
+
+    def rollout_turn(self) -> str:
+        """Say what changed in the rollouts, each thing once, as messages of their own in RELEASE_CHANNEL."""
+        said, record = self.rollout_events()
+        self.state["rollouts"] = record
+        self.save_state()  # recorded before it is said: at worst it's never said, never twice
+        look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
+        for key, text in said:
+            if key.startswith("held:"):
+                try:  # which alerts hold it, by the rollout gate's own query
+                    names = look.gate_alerts(key.split(":")[1])
+                    text += f" Alerts holding it: {', '.join(names)}." if names else ""
+                except (lookups.LookupFailed, ValueError) as exc:
+                    self.log(f"Gate alerts not read: {exc}")
+            self.alert(text)
+        return f"{len(said)} said" if said else ""
 
     def notes_window_open(self, w: dict[str, Any]) -> bool:
         """From Friday at NOTES_HOUR_UTC until base's window closes (Sunday 18:00 UTC)."""
@@ -1461,6 +1502,15 @@ class Bot:
                 weekly_note = f"skipped this turn ({journal_reason(exc)})"
                 hold_thread_mentions = True
                 self.outcome("weekly", exc)
+        rollout_note = ""
+        if ROLLOUTS and REPLY:
+            try:
+                rollout_note = self.rollout_turn()
+                self.outcome("rollouts")
+            except rollouts.Unavailable as exc:
+                self.log(f"Rollout watch failed: {exc}")
+                rollout_note = f"skipped this turn ({exc})"
+                self.outcome("rollouts", exc)
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()
@@ -1516,6 +1566,8 @@ class Bot:
         note += "." if REPLY else ". Replies are off; nothing was posted."
         if weekly_note:
             note += f" Weekly thread: {weekly_note}."
+        if rollout_note:
+            note += f" Rollouts: {rollout_note}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:

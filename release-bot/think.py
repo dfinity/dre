@@ -64,7 +64,11 @@ MESSAGE>>>"""
 
 
 MAX_STEPS = 5  # AI calls for one message: up to four rounds of lookups, then the answer
-MAX_TOKENS = 1024
+# Claude Opus 5.5 always thinks, and its thinking counts toward max_tokens: room for both.
+MAX_TOKENS = 8000
+# The last step's nudge. Forced tool_choice ("any", or one tool) is refused with HTTP 400 by
+# Claude Opus 5.5, the model Open Agents routes the agent to, so the prompt steers instead.
+LAST_STEP_TEXT = "That was your last lookup. Call the answer tool now, with what you found."
 ANSWER_TOOL: dict[str, Any] = {
     "name": "answer",
     "description": "Give your answer: the one action to take and what to tell them. Call it once, when "
@@ -87,7 +91,7 @@ def system_prompt(facts: str, rules: list[str]) -> str:
     actions = "\n".join(f"- {name}: {what}" for name, what in ACTIONS.items())
     return f"""You are the Release Agent for DFINITY's weekly IC OS release, in the #eng-release channel.
 A DRE operator wrote to you. Work out what they want, look up what you need, then call the `answer`
-tool once, with ONE action from this list:
+tool once, with ONE action from this list. Always end with the `answer` tool, never with plain text:
 {actions}
 
 The facts below come from your own records and can be out of date, and they don't cover the NNS.
@@ -120,15 +124,19 @@ def chat_request(system: str, messages: list[dict[str, Any]], tools: list[dict[s
                  final: bool) -> dict[str, Any]:
     """An Anthropic Messages request for agentThinkChat. Open Agents sets the model.
 
-    Every step must call a tool; the last one must call `answer`.
+    The model picks its tools (tool_choice "auto"): Claude Opus 5.5 refuses forced tool use, so
+    the system prompt asks for the `answer` tool, and on the last step (`final`) the latest
+    message says so too. A text answer is still read, like agentThink's.
     """
+    if final and messages and isinstance(messages[-1].get("content"), list):
+        last = messages[-1]
+        messages = [*messages[:-1], {**last, "content": [*last["content"], {"type": "text", "text": LAST_STEP_TEXT}]}]
     return {
         "model": "set-by-open-agents",
         "max_tokens": MAX_TOKENS,
         "system": system,
         "messages": messages,
         "tools": [*tools, ANSWER_TOOL],
-        "tool_choice": {"type": "tool", "name": ANSWER_TOOL["name"]} if final else {"type": "any"},
     }
 
 
@@ -199,6 +207,15 @@ def json_object(text: str) -> dict[str, Any] | None:
 def parse_instruction(text: str) -> dict[str, Any]:
     """The chosen action, from the AI's text, checked. Anything malformed becomes "none" with no reply."""
     return parse_choice(json_object(text) or {})
+
+
+def parse_text_answer(text: str) -> dict[str, Any]:
+    """An answer given as text instead of the `answer` tool: a JSON action, as from agentThink, or else
+    the text itself as a reply that changes nothing (action "none")."""
+    choice = parse_instruction(text)
+    if choice["action"] == "none" and not choice.get("reply") and text.strip() and json_object(text) is None:
+        return {"action": "none", "reply": clean(text, MAX_REPLY_CHARS)}
+    return choice
 
 
 def parse_choice(data: Any) -> dict[str, Any]:
