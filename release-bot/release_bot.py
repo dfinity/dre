@@ -35,11 +35,13 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, cast
 
 import hook
+import lookups
 import notes
 import release
 import think
@@ -91,8 +93,38 @@ NOTES_HOUR_UTC = int(os.environ.get("RELEASE_BOT_NOTES_HOUR_UTC", "10"))
 OPERATORS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_OPERATORS", "").split(",") if m.strip())
 THINK_FAILED_TEXT = ("I couldn't work out that request just now (my AI budget may be used up). "
                      "Please try again later, or ask DRE.")
+LIMIT_TEXT = ("I couldn't work that out within the lookups I may make for one message. Please ask "
+              "something narrower, or ask DRE.")
+BUDGET_SPENT_TEXT = ("I've used up today's AI budget, so I can't work out requests until it resets at "
+                     "00:00 UTC. Please ask DRE meanwhile.")
+# Said once per UTC day, as a message of its own in RELEASE_CHANNEL, when the AI can't answer.
+AI_BUDGET_ALERT = ("Heads-up: I've used up today's AI budget in Open Agents ({detail}). Until it resets at "
+                   "00:00 UTC I can't work out requests here, and automatic steps that DRE's standing "
+                   "instructions must allow wait. Everything else carries on. DRE can raise the budget "
+                   "in Open Agents.")
+AI_DOWN_ALERT = ("Heads-up: my AI isn't answering right now ({detail}), so I can't work out requests here, "
+                 "and automatic steps that DRE's standing instructions must allow wait. Everything else "
+                 "carries on, and I'll keep trying. DRE can check the Release Agent in Open Agents.")
+# Said in RELEASE_CHANNEL when part of the bot keeps failing (Bot.trouble), and when it works again.
+ERROR_ALERT_AFTER = 2  # failures in a row: a single blip stays quiet
+TROUBLE_WHAT = {
+    "weekly": "the weekly release step (the thread, base and the release notes)",
+    "turn": "my regular turn",
+    "loop": "my check-in with Open Agents",
+}
+ERROR_ALERT = ("Heads-up: I'm hitting errors in {what}: {count} failures in a row since {since} UTC, the "
+               "last one: {reason}. I keep retrying. DRE can look at my logs in dm1-dre1.")
+RECOVERED_ALERT = "Back to normal: {what} is working again, after failing since {since} UTC."
+BUDGET_RE = re.compile(r"daily (?:call|token) budget exhausted \([^)]*\)")
+HTTP_RE = re.compile(r"provider returned HTTP (\d{3})")
+# Read-only lookups before answering DRE (lookups.py): on unless RELEASE_BOT_LOOKUPS=0.
+# Off, or while agentThinkChat refuses, the AI answers from the facts alone.
+LOOKUPS = os.environ.get("RELEASE_BOT_LOOKUPS", "1") != "0"
+# After agentThinkChat refuses (no route for it, say), answer from the facts this long.
+CHAT_RETRY_S = 3600
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
+PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
 HOOK_SECRET_FILE = os.environ.get("RELEASE_BOT_HOOK_SECRET_FILE", "")
 HOOK_PORT = int(os.environ.get("RELEASE_BOT_HOOK_PORT", "8080"))
 STATE_FILE = Path(
@@ -117,8 +149,12 @@ ALLOWED_METHODS = {
     (OPEN_MESSAGING, "listMessages"),
     # Only ever called by Bot.post: a message in RELEASE_CHANNEL, pinging no one.
     (OPEN_MESSAGING, "postMessage"),
-    # One metered AI call per DRE instruction, and per standing-instruction check (think.py).
+    # One metered AI call per standing-instruction check, and per DRE instruction
+    # when agentThinkChat isn't available (think.py).
     (OPEN_AGENTS, "agentThink"),
+    # Metered AI calls for a DRE instruction, with read-only lookups as tools
+    # (lookups.py): at most think.MAX_STEPS per message.
+    (OPEN_AGENTS, "agentThinkChat"),
 }
 
 DEFAULT_INTERVAL_S = 3600
@@ -155,12 +191,52 @@ class CallError(Exception):
     def __init__(self, message: str, safe: str | None = None) -> None:
         super().__init__(message)
         self.safe = safe if safe is not None else message
+        self.sanitized = safe is not None  # `safe` was written by the code, not copied from a response
+
+
+class ChatRefused(CallError):
+    """agentThinkChat refused the call, or answered in a shape the bot can't read."""
+
+
+class LimitReached(CallError):
+    """The AI used every call one message may take (think.MAX_STEPS) without answering."""
+
+
+def ai_trouble(exc: CallError) -> tuple[str, str]:
+    """Why an AI call failed, for the channel: ("budget", Open Agents' words) or ("down", a fixed phrase).
+
+    Only Open Agents' own refusals are quoted, never a provider's response.
+    """
+    detail = str(exc)
+    spent = BUDGET_RE.search(detail)
+    if spent:
+        return "budget", spent.group(0)
+    if "paused by operator" in detail:
+        return "down", "the Release Agent is paused in Open Agents"
+    if "no AI route configured" in detail:
+        return "down", "Open Agents has no AI route for me"
+    http = HTTP_RE.search(detail)
+    if http:
+        return "down", f"the AI provider answered HTTP {http.group(1)}"
+    return "down", "the AI call failed"
 
 
 def journal_reason(exc: Exception) -> str:
     """What the journal may say about a failure: never message text."""
     if isinstance(exc, CallError):
         return exc.safe[:200]
+    return type(exc).__name__
+
+
+def error_reason(exc: Exception) -> str:
+    """What the channel may hear about a failure: which call failed and how, never response text."""
+    if isinstance(exc, weekly.GitHubError):
+        return str(exc)[:200]  # written by weekly/release: method, path without its query, status or error type
+    if isinstance(exc, CallError):
+        if exc.sanitized:
+            return exc.safe[:200]
+        # "<method> refused: <the canister's words>": the canister's words stay out.
+        return str(exc).split(":", 1)[0][:80]
     return type(exc).__name__
 
 
@@ -237,7 +313,7 @@ class Dfx:
     def call(self, canister: str, method: str, args: str = "()", query: bool = False,
              secret: str | None = None) -> Any:
         if (canister, method) not in ALLOWED_METHODS:
-            raise CallError(f"{method} is not on the allowed list")
+            raise CallError(f"{method} is not on the allowed list", safe=f"{method} is not on the allowed list")
         cmd = [DFX, "canister", "--ic", "--identity", self.identity, "call"]
         if query:
             cmd.append("--query")
@@ -279,6 +355,17 @@ class Bot:
     clock: Callable[[], float] = time.monotonic
     # Set by the webhook listener (hook.py) when a signed delivery arrives.
     wake: threading.Event = field(default_factory=threading.Event)
+    # Until when DRE's instructions are worked out without lookups (agentThinkChat refused).
+    chat_off_until: dt.datetime | None = None
+    # The NNS proposal list's opener (lookups.py); tests pass their own.
+    opener: Callable[..., Any] = urllib.request.urlopen
+    # AI calls made for the message being worked out (decide), against think.MAX_STEPS.
+    chat_calls: int = 0
+    # What the last turn's parts did (Bot.trouble's kinds): the failure, or None when it worked.
+    # Counted once the turn is journaled, so its saves never commit an unjournaled turn.
+    outcomes: dict[str, Exception | None] = field(default_factory=dict)
+    # Why the last iteration took no turn: Open Agents' refusal, PAUSED, or None (it took one).
+    refusal: CallError | str | None = None
 
     # ---- reads -----------------------------------------------------------
     def my_member(self) -> dict[str, Any] | None:
@@ -437,7 +524,7 @@ class Bot:
                 f"{candid_text(reply_to)}, vec {{}}, \"\")")
         res = self.call(OPEN_MESSAGING, "postMessage", args)
         if not res.get("ok"):
-            raise CallError(f"postMessage refused: {res.get('message', '')}")
+            raise CallError(f"postMessage refused: {res.get('message', '')}", safe="postMessage refused")
         return str(res.get("id", ""))
 
     # ---- the weekly feature-build thread -----------------------------------
@@ -677,6 +764,149 @@ class Bot:
         if not res.get("ok"):
             raise CallError(f"agentThink refused: {res.get('message', '')}", safe="agentThink refused")
         return think.text_of(str(res.get("body", "")))
+
+    def think_chat(self, request: dict[str, Any]) -> list[dict[str, Any]]:
+        """One metered AI call with tools (think.chat_request). Returns the response's content blocks."""
+        res = self.call(OPEN_AGENTS, "agentThinkChat", f"({candid_text(json.dumps(request))})")
+        if not res.get("ok"):
+            raise ChatRefused(f"agentThinkChat refused: {res.get('message', '')}", safe="agentThinkChat refused")
+        blocks = think.content_blocks(str(res.get("body", "")))
+        if blocks is None:
+            raise ChatRefused("agentThinkChat's answer isn't an Anthropic Messages response",
+                              safe="agentThinkChat answered in an unknown shape")
+        return blocks
+
+    def ai_unavailable(self, exc: CallError) -> str:
+        """Say in RELEASE_CHANNEL, as a message of its own, that the AI can't answer, and why.
+
+        Once per UTC day for each kind of trouble (a spent budget, anything
+        else), as Open Agents' budgets reset at 00:00 UTC. Returns the kind.
+        """
+        kind, detail = ai_trouble(exc)
+        if not REPLY:
+            return kind
+        day = self.now().date().isoformat()
+        said = dict(self.state.get("aiAlerts") or {})
+        if said.get(kind) == day:
+            return kind
+        said[kind] = day
+        self.state["aiAlerts"] = said
+        self.save_state()  # recorded before it is said: at worst it's never said, never twice
+        self.alert((AI_BUDGET_ALERT if kind == "budget" else AI_DOWN_ALERT).format(detail=detail))
+        return kind
+
+    def alert(self, text: str) -> None:
+        """A message of its own in RELEASE_CHANNEL; a failure to post is logged, never raised."""
+        try:
+            self.post(text)
+        except Exception as exc:  # the trouble may be Open Messaging itself
+            self.log(f"Alert not posted: {journal_reason(exc)}")
+
+    def trouble(self, kind: str, exc: Exception) -> None:
+        """Count a failure of `kind` (TROUBLE_WHAT); the channel hears of it from ERROR_ALERT_AFTER in a row.
+
+        Once a day per kind, saved before it is said. A blip that clears by
+        itself stays quiet.
+        """
+        errors = dict(self.state.get("errors") or {})
+        e = dict(errors.get(kind) or {"count": 0, "since": f"{self.now():%Y-%m-%d %H:%M}"})
+        e["count"] = int(e.get("count", 0)) + 1
+        day = self.now().date().isoformat()
+        say = REPLY and e["count"] >= ERROR_ALERT_AFTER and e.get("said") != day
+        if say:
+            e["said"] = day
+        errors[kind] = e
+        self.state["errors"] = errors
+        self.save_state()
+        if say:
+            self.alert(ERROR_ALERT.format(what=TROUBLE_WHAT[kind], count=e["count"], since=e["since"],
+                                          reason=error_reason(exc)))
+
+    def outcome(self, kind: str, exc: Exception | None = None) -> None:
+        """Note how part `kind` did this turn; a failure stands over a later success."""
+        if exc is not None or kind not in self.outcomes:
+            self.outcomes[kind] = exc
+
+    def count_outcomes(self, turn_failure: Exception | None) -> None:
+        """Count the journaled turn's failures, and say recoveries (trouble, trouble_over)."""
+        outcomes = {**self.outcomes, "turn": turn_failure}
+        self.outcomes = {}
+        for kind, exc in outcomes.items():
+            if exc is not None:
+                self.trouble(kind, exc)
+            else:
+                self.trouble_over(kind)
+
+    def trouble_over(self, kind: str) -> None:
+        """`kind` worked: forget its failures, and if the channel heard of them, say it works again."""
+        errors = dict(self.state.get("errors") or {})
+        e = errors.pop(kind, None)
+        if e is None:
+            return
+        self.state["errors"] = errors
+        self.save_state()
+        if e.get("said") and REPLY:
+            self.alert(RECOVERED_ALERT.format(what=TROUBLE_WHAT[kind], since=e.get("since", "?")))
+
+    def decide(self, m: dict[str, Any], w: dict[str, Any], rules: list[str]) -> dict[str, Any]:
+        """What the AI makes of a DRE operator's message: think.parse_choice's checked action.
+
+        With lookups, the AI looks up what it needs first. If agentThinkChat
+        refuses or the loop goes wrong, it answers in one agentThink call from
+        the facts alone, if the message has a call left; a refusal also keeps
+        lookups off for CHAT_RETRY_S, so a missing route doesn't cost a wasted
+        call per message. Never more than think.MAX_STEPS calls a message.
+        Raises CallError (LimitReached when the AI used them all without
+        answering) if there's no answer.
+        """
+        text = str(m.get("text", ""))
+        facts = self.facts(w)
+        self.chat_calls = 0
+        if LOOKUPS and (self.chat_off_until is None or self.now() >= self.chat_off_until):
+            try:
+                return self.decide_with_lookups(text, facts, rules, w)
+            except LimitReached:
+                raise
+            except CallError as exc:
+                self.log(f"Lookups unavailable, answering from the facts: {str(exc)[:300]}")
+                if isinstance(exc, ChatRefused):
+                    self.chat_off_until = self.now() + dt.timedelta(seconds=CHAT_RETRY_S)
+                if self.chat_calls >= think.MAX_STEPS:
+                    raise  # the message's last call failed: no further one
+        return think.parse_instruction(self.think(think.instruction_prompt(text, facts, rules)))
+
+    def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
+        """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
+        look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
+                               opener=self.opener)
+        system = think.system_prompt(facts, rules)
+        messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
+        for step in range(think.MAX_STEPS):
+            final = step == think.MAX_STEPS - 1
+            self.chat_calls += 1  # counted before the call: a failed one may still be metered
+            blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final))
+            uses = [b for b in blocks if b.get("type") == "tool_use"]
+            answer = next((u for u in uses if u.get("name") == think.ANSWER_TOOL["name"]), None)
+            if answer is not None:
+                return think.parse_choice(answer.get("input"))
+            if not uses:
+                # Text instead of a tool call: read an answer from it, as from agentThink.
+                return think.parse_instruction(think.blocks_text(blocks))
+            if final:
+                break
+            messages.append({"role": "assistant", "content": blocks})
+            results = []
+            for i, use in enumerate(uses):
+                name = str(use.get("name", ""))
+                if i < lookups.MAX_PER_STEP:
+                    out, failed = look.run(name, use.get("input"))
+                else:  # every request needs a result, but not every request is run
+                    out, failed = f"Not looked up: at most {lookups.MAX_PER_STEP} lookups at a time.", True
+                self.log(f"Lookup {weekly.plain(name, 40)}: {'failed' if failed else 'ok'}")
+                results.append({"type": "tool_result", "tool_use_id": use.get("id"), "content": out,
+                                **({"is_error": True} if failed else {})})
+            messages.append({"role": "user", "content": results})
+        raise LimitReached(f"no answer after {think.MAX_STEPS} AI calls", safe="the AI didn't answer")
 
     def base_window_open(self, w: dict[str, Any]) -> bool:
         """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
@@ -923,8 +1153,12 @@ class Bot:
             say_once(f"merged:{pr.number}", pr.head_sha, notes.merged_text(pr))
             done.append(f"merged {pr.url}")
         open_now = {(p.version, p.os_kind) for p in prs}
+        merged_now = {(p.version, p.os_kind) for p in prs if p.url in (n.get("merged") or [])}
         missing = [f"{os_kind} {v[:8]}" for v, os_kind in wanted
                    if (v, os_kind) not in open_now and not notes.published(self.github, v, os_kind)]
+        # The week's notes not merged yet (open PRs, and those with no PR yet), for next_steps.
+        n["left"] = [f"{os_kind} {v[:8]}" for v, os_kind in wanted
+                     if (v, os_kind) in open_now - merged_now] + missing
         save()
         parts = done + [f"waiting: {', '.join(waiting)}"] * bool(waiting)
         parts += [f"no notes PR yet for {', '.join(missing)}"] * bool(missing)
@@ -952,6 +1186,7 @@ class Bot:
             except CallError as exc:
                 self.log(f"Standing instructions not checked: {str(exc)[:300]}")
                 allow, why = False, "I couldn't check DRE's standing instructions just now (AI unavailable)"
+                self.ai_unavailable(exc)
         b["ruleCheck"] = {"key": key, "at": self.now().isoformat(), "allow": allow, "why": why}
         return allow, why
 
@@ -996,7 +1231,14 @@ class Bot:
             else:
                 notes_line = ("Release notes PRs: no longer merged automatically (Sunday's 18:00 UTC cutoff "
                               "has passed); DRE merges any still open")
-            lines.append(notes_line + (f"; merged so far: {', '.join(merged_notes)}." if merged_notes else "."))
+            left = (w.get("notes") or {}).get("left")
+            if left == []:  # by me or by DRE
+                notes_line += "; all of this week's are merged"
+                notes_line += f" ({', '.join(merged_notes)} by me)" if merged_notes else ""
+            else:
+                notes_line += f"; merged so far: {', '.join(merged_notes)}" if merged_notes else ""
+                notes_line += f"; not merged yet: {', '.join(left)}" if left else ""
+            lines.append(notes_line + ".")
         lines.append(f"Feature-build requests: {'closed' if w.get('closed') else 'open until Friday'} "
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
@@ -1026,10 +1268,17 @@ class Bot:
         if b.get("held") or b.get("stopped"):
             return "nothing from me until DRE says to resume: the week's base and release notes are on hold."
         if b.get("listed") or b.get("prMerged"):
+            left = (w.get("notes") or {}).get("left")
+            if left == []:
+                # Every note the week needs is merged, by me or by DRE: only the proposals and the vote are left.
+                mine = f" ({', '.join(merged_notes)} by me)" if merged_notes else ""
+                return (f"all of this week's release notes are merged{mine}, and each merge makes the "
+                        f"release controller submit that version's proposal; {after}.")
             if merged_notes:
                 # Some merged, not necessarily all: the rest still follow the usual path.
+                rest = f"the rest ({', '.join(left)})" if left else "this week's other notes PRs"
                 return (f"the release controller submits the proposals for the notes merged so far "
-                        f"({', '.join(merged_notes)}); for this week's other notes PRs, {proposals}; {after}.")
+                        f"({', '.join(merged_notes)}); for {rest}, {proposals}; {after}.")
             return ("the release controller drafts the release notes and opens a PR for each "
                     f"(GuestOS for every version, HostOS for base); {proposals}; {after}.")
         if b.get("pr"):
@@ -1112,11 +1361,12 @@ class Bot:
             except weekly.GitHubError as exc:
                 self.log(f"Release Testing not checked: {str(exc)[:200]}")
         try:
-            choice = think.parse_instruction(self.think(
-                think.instruction_prompt(str(m.get("text", "")), self.facts(w), rules)))
+            choice = self.decide(m, w, rules)
         except CallError as exc:
             self.log(f"Instruction not understood: {str(exc)[:300]}")
-            return THINK_FAILED_TEXT
+            if isinstance(exc, LimitReached):
+                return LIMIT_TEXT  # the AI answered every call: nothing for the channel to hear
+            return BUDGET_SPENT_TEXT if self.ai_unavailable(exc) == "budget" else THINK_FAILED_TEXT
         action = choice["action"]
         # Who asked for what, kept with the effect (instruction() saves both)
         # until a journal row records it: see iteration().
@@ -1200,14 +1450,17 @@ class Bot:
         # back mentions that are thread replies (they may be in it) rather than
         # answer them generically. Top-level mentions still get their reply.
         hold_thread_mentions = False
+        self.outcomes = {}
         if weekly_on:
             try:
                 weekly_note = self.weekly_turn()
+                self.outcome("weekly")
             except Exception as exc:  # GitHub or a canister call failed: mentions still go on
                 self.state = dict(self.committed)
                 self.log(f"Weekly thread failed: {str(exc)[:300]}")
                 weekly_note = f"skipped this turn ({journal_reason(exc)})"
                 hold_thread_mentions = True
+                self.outcome("weekly", exc)
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()
@@ -1272,6 +1525,7 @@ class Bot:
                 self.state = dict(self.committed)
                 self.log(f"Base step failed: {str(exc)[:300]}")
                 base_note = f"skipped this turn ({journal_reason(exc)})"
+                self.outcome("weekly", exc)
             if base_note:
                 note += f" Base release: {base_note}."
         if weekly_on and NOTES and not hold_thread_mentions and self.replies_left <= 0:
@@ -1283,6 +1537,7 @@ class Bot:
                 self.state = dict(self.committed)
                 self.log(f"Notes step failed: {str(exc)[:300]}")
                 notes_note = f"skipped this turn ({journal_reason(exc)})"
+                self.outcome("weekly", exc)
             if notes_note:
                 note += f" Release notes: {notes_note}."
         # listMentions returns only the NEWEST mentions after the cursor, one
@@ -1301,23 +1556,31 @@ class Bot:
         pass `next_run_ns`, the scheduled turn's time: it stays when it was, and
         Open Agents is told so. Otherwise the next run is one interval from now.
         """
+        self.refusal = None
         ci = self.check_in()
         if not ci.get("ok"):
-            self.log(f"Not checked in: {ci.get('message', '')}")
+            message = str(ci.get("message", ""))
+            self.log(f"Not checked in: {message}")
+            self.refusal = (PAUSED if "paused" in message else
+                            CallError(f"agentCheckIn refused: {message}", safe="agentCheckIn refused"))
             return NOT_LINKED_SLEEP_S
         spec = first(ci.get("spec", [])) or {}
         interval = parse_schedule(spec.get("schedule", ""))
         if spec.get("paused"):
             self.log("Paused in Open Agents; sleeping.")
+            self.refusal = PAUSED
             return min(interval, 900)
         begin = self.call(OPEN_AGENTS, "agentBeginTurn")
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
+            self.refusal = CallError(f"agentBeginTurn refused: {begin.get('message', '')}",
+                                     safe="Open Agents declined the turn")
             return interval
         # Mentions not answered are committed only once the turn is journaled: if
         # journaling fails, the next turn sees them again. A failure rolls back
         # to the state on disk, which already holds every reply that went out.
         try:
+            turn_failure: Exception | None = None
             try:
                 note = self.turn()
                 kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
@@ -1327,6 +1590,7 @@ class Bot:
                 self.log(f"Turn failed: {str(exc)[:300]}")
                 note = f"turn failed: {journal_reason(exc)}"
                 kind = "error"
+                turn_failure = exc
             # Who asked for which action, by member id, until a row records it:
             # kept on disk with each instruction's effect, so a failed turn or a
             # refused row still gets it journaled next time. Never the message text.
@@ -1337,7 +1601,8 @@ class Bot:
             try:
                 appended = self.call(OPEN_AGENTS, "journalAppend", f"({candid_text(kind)}, {candid_text(note)})")
                 if not appended.get("ok"):
-                    raise CallError(f"journalAppend refused: {appended.get('message', '')}")
+                    raise CallError(f"journalAppend refused: {appended.get('message', '')}",
+                                    safe="journalAppend refused")
             except Exception:
                 self.state = dict(self.committed)
                 raise
@@ -1348,6 +1613,8 @@ class Bot:
                 else:
                     self.state.pop("unjournaled", None)
             self.save_state()
+            # Journaled and saved: now the turn's failures may be counted (and saved) too.
+            self.count_outcomes(turn_failure)
             if heartbeat:
                 beat = self.call(OPEN_AGENTS, "agentHeartbeat", f"({candid_text(note[:200])})")
                 if not beat.get("ok"):
@@ -1422,10 +1689,15 @@ class Bot:
                         self.iteration(heartbeat=False, next_run_ns=due_ns)
                     failures = 0
                     backoff = None
+                    if isinstance(self.refusal, CallError):
+                        self.trouble("loop", self.refusal)  # Open Agents refused: no turn was taken
+                    elif self.refusal is None:
+                        self.trouble_over("loop")
                 except Exception as exc:  # a transient failure must not stop the runner
                     failures += 1
                     backoff = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
                     self.log(f"Iteration failed ({failures} in a row), retrying in {backoff}s: {str(exc)[:300]}")
+                    self.trouble("loop", exc)
                 # Measured from when the attempt ended: slow calls don't eat the wait.
                 after = self.clock()
                 last_turn = after

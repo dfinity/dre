@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import tempfile
@@ -11,6 +12,7 @@ from typing import Any
 from unittest import mock
 
 import release_bot
+import weekly
 from release_bot import (
     ALLOWED_METHODS,
     EXPECTED_MEMBER,
@@ -67,6 +69,9 @@ def loop_answers(access: dict[str, Any], mentions: list[dict[str, Any]] | None =
         (OPEN_MESSAGING, "listThread"): [],
         (OPEN_MESSAGING, "listMessages"): [],
         (OPEN_MESSAGING, "postMessage"): {"ok": True, "id": "MSG-REPLY", "message": ""},
+        # No route for AI calls with tools: instructions are answered from the facts
+        # alone (agentThink). The lookup tests (test_lookups.py) answer this one.
+        (OPEN_AGENTS, "agentThinkChat"): {"ok": False, "message": "no AI route configured", "body": ""},
     }
 
 
@@ -90,7 +95,7 @@ class HelpersTest(unittest.TestCase):
 class DfxTest(unittest.TestCase):
     def test_refuses_methods_outside_the_allowed_list(self) -> None:
         for canister, method in [(OPEN_MESSAGING, "deleteMessage"), (OPEN_TEAM, "proposeAgentGrant"),
-                                 (OPEN_AGENTS, "agentThinkChat")]:
+                                 (OPEN_AGENTS, "ai_chat")]:
             with mock.patch("subprocess.run") as run:
                 with self.assertRaises(CallError):
                     Dfx("release-bot").call(canister, method)
@@ -98,10 +103,11 @@ class DfxTest(unittest.TestCase):
 
     def test_allowed_list_has_no_governance_tools_or_chat_edits(self) -> None:
         methods = {m for _, m in ALLOWED_METHODS}
-        # Plain agentThink (text in, text out) for DRE's instructions; no tool-calling
-        # AI, no proposals or approvals, no edits to anyone's messages.
+        # Metered agentThink and agentThinkChat (whose tools are the bot's own read-only
+        # lookups); no other AI door, no proposals or approvals, no edits to anyone's messages.
         self.assertIn("agentThink", methods)
-        for forbidden in ("agentThinkChat", "proposeAction", "proposeAgentGrant", "approveAction",
+        self.assertIn("agentThinkChat", methods)
+        for forbidden in ("ai_chat", "ai_ask", "proposeAction", "proposeAgentGrant", "approveAction",
                           "deleteMessage", "editMessage", "joinChannel"):
             self.assertNotIn(forbidden, methods)
 
@@ -294,7 +300,10 @@ class FailureTest(unittest.TestCase):
         bot.run(once=True)  # must not raise
         # Neither memory nor disk moved past the mention that was never journaled.
         self.assertEqual(bot.state["mentionsSinceNs"], 1000)
-        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state.pop("errors")["loop"]["count"], 1)  # counted; one failure isn't said
+        self.assertEqual(state, {"mentionsSinceNs": 1000})
+        self.assertNotIn("postMessage", fake.methods())
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
         self.assertIn("retrying in 60s", logs[-1])
 
@@ -307,7 +316,9 @@ class FailureTest(unittest.TestCase):
         bot, fake, logs = make_bot(answers, self.dir)
         bot.run(once=True)
         self.assertEqual(bot.state["mentionsSinceNs"], 1000)
-        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state.pop("errors")["loop"]["count"], 1)
+        self.assertEqual(state, {"mentionsSinceNs": 1000})
         self.assertNotIn("agentHeartbeat", fake.methods())
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
         self.assertIn("journalAppend refused", logs[-1])
@@ -783,12 +794,169 @@ class ReplyTest(unittest.TestCase):
         bot.run(once=True)
         journal = [args for _, m, args in fake.calls if m == "journalAppend"][0]
         self.assertIn('"error"', journal)
-        self.assertIn("postMessage refused: rate limited", journal)
+        self.assertIn("postMessage refused", journal)
+        self.assertNotIn("rate limited", journal)  # the canister's words go to the runner's log only
         # MSG-1 went out and stays committed; MSG-2 is retried next turn.
         self.assertEqual(bot.state["mentionsSinceNs"], 1001)
-        self.assertEqual(json.loads((self.dir / "state.json").read_text()),
-                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"],
-                          "inflight": {"id": "MSG-2", "botMessages": 0}})
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state.pop("errors")["turn"]["count"], 1)
+        self.assertEqual(state, {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"],
+                                 "inflight": {"id": "MSG-2", "botMessages": 0}})
+
+
+class ErrorAlertTest(unittest.TestCase):
+    """When part of the bot keeps failing, the channel hears it once a day, and again when it works."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        self.when = dt.datetime(2026, 12, 4, 10, 5, tzinfo=dt.timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def bot(self) -> tuple[Bot, FakeCanisters]:
+        fake = FakeCanisters(self.answers)
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", now=lambda: self.when)
+        bot.load_state()
+        return bot, fake
+
+    @staticmethod
+    def posts(fake: FakeCanisters) -> list[str]:
+        return [args for _, m, args in fake.calls if m == "postMessage"]
+
+    def test_the_second_failure_in_a_row_is_said_once_a_day_and_the_recovery_too(self) -> None:
+        bot, fake = self.bot()
+        github_down = weekly.GitHubError("GitHub GET repos/dfinity/ic/git/matching-refs/heads/rc--2026-12-03_: "
+                                         "HTTP 502", 502)
+        bot.trouble("weekly", github_down)
+        self.assertEqual(self.posts(fake), [])  # one failure: quiet
+        bot.trouble("weekly", github_down)
+        bot.trouble("weekly", github_down)
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # said once, not at every failure
+        self.assertIn("Heads-up: I'm hitting errors in the weekly release step (the thread, base and the "
+                      "release notes): 2 failures in a row since 2026-12-04 10:05 UTC, the last one: GitHub GET "
+                      "repos/dfinity/ic/git/matching-refs/heads/rc--2026-12-03_: HTTP 502.", posts[0])
+        self.assertIn(', "", vec {}', posts[0])  # a message of its own
+        bot.trouble_over("weekly")
+        self.assertIn("Back to normal: the weekly release step (the thread, base and the release notes) is "
+                      "working again, after failing since 2026-12-04 10:05 UTC.", self.posts(fake)[1])
+        self.assertEqual(bot.state["errors"], {})
+
+    def test_a_blip_that_clears_is_never_said(self) -> None:
+        bot, fake = self.bot()
+        bot.trouble("turn", CallError("listMentions failed: timeout", safe="listMentions failed"))
+        bot.trouble_over("turn")
+        self.assertEqual(self.posts(fake), [])
+        bot.trouble_over("turn")  # nothing to forget: no state write either
+        self.assertEqual(self.posts(fake), [])
+
+    def test_a_new_day_says_it_again(self) -> None:
+        bot, fake = self.bot()
+        for _ in range(3):
+            bot.trouble("loop", CallError("agentCheckIn failed: x", safe="agentCheckIn failed (dfx exited 1)"))
+        self.when += dt.timedelta(days=1)
+        bot.trouble("loop", CallError("agentCheckIn failed: x", safe="agentCheckIn failed (dfx exited 1)"))
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 2)
+        self.assertIn("4 failures in a row since 2026-12-04 10:05 UTC, the last one: agentCheckIn failed "
+                      "(dfx exited 1)", posts[1])
+
+    def test_quiet_while_replies_are_off(self) -> None:
+        with mock.patch.object(release_bot, "REPLY", False):
+            bot, fake = self.bot()
+            for _ in range(3):
+                bot.trouble("turn", CallError("x"))
+            bot.trouble_over("turn")
+        self.assertEqual(self.posts(fake), [])
+
+    def test_a_failing_weekly_step_is_counted_once_the_turn_is_journaled(self) -> None:
+        def broken() -> str:
+            raise weekly.GitHubError("GitHub GET repos/dfinity/ic/pulls/1: HTTP 403", 403)
+
+        with mock.patch.object(release_bot, "THREAD", True), mock.patch.object(release_bot, "REPLY", True):
+            for _ in range(2):
+                bot, fake = self.bot()
+                bot.weekly_turn = broken  # type: ignore[method-assign]
+                bot.iteration(heartbeat=False)
+            self.assertIn("errors in the weekly release step", self.posts(fake)[0])
+            self.assertIn("GitHub GET repos/dfinity/ic/pulls/1: HTTP 403", self.posts(fake)[0])
+            methods = fake.methods()
+            self.assertLess(methods.index("journalAppend"), methods.index("postMessage"))  # journaled first
+            bot, fake = self.bot()
+            bot.weekly_turn = lambda: ""  # type: ignore[method-assign]
+            bot.iteration(heartbeat=False)
+            self.assertIn("Back to normal: the weekly release step", self.posts(fake)[0])
+
+    def test_base_and_notes_failures_count_for_the_weekly_step(self) -> None:
+        def broken(_w: dict[str, Any]) -> str:
+            raise weekly.GitHubError("GitHub PUT repos/dfinity/dre/pulls/2224/merge: HTTP 500", 500)
+
+        for step, flag in (("base_turn", "BASE"), ("notes_turn", "NOTES")):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            with mock.patch.object(release_bot, "THREAD", True), mock.patch.object(release_bot, "REPLY", True), \
+                    mock.patch.object(release_bot, flag, True):
+                for _ in range(2):
+                    bot, fake = self.bot()
+                    bot.weekly_turn = lambda: ""  # type: ignore[method-assign]
+                    setattr(bot, step, broken)
+                    bot.iteration(heartbeat=False)
+            posts = self.posts(fake)
+            self.assertEqual(len(posts), 1, step)  # the weekly step worked, but base or notes didn't: no recovery
+            self.assertIn("errors in the weekly release step", posts[0])
+            self.assertIn("HTTP 500", posts[0])
+
+    def test_an_unjournaled_turn_commits_nothing_even_after_a_failure(self) -> None:
+        mentions: list[dict[str, Any]] = [{"channelId": "CH-0465", "id": "MSG-9", "createdAt": 5000}]
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"}, mentions)
+        self.answers[(OPEN_AGENTS, "journalAppend")] = {"ok": False, "message": "append refused"}
+        (self.dir / "state.json").write_text(json.dumps(
+            {"mentionsSinceNs": 1000, "errors": {"turn": {"count": 1, "since": "2026-12-04 10:00", "said": ""}}}))
+        bot, _ = self.bot()
+        bot.run(once=True)
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state["mentionsSinceNs"], 1000)  # the turn worked, but wasn't journaled
+        self.assertEqual(state["errors"]["turn"]["count"], 1)  # nor counted as working
+
+    def test_refusals_are_counted_but_a_pause_is_not(self) -> None:
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = {"ok": False, "message": "identity not active in the directory"}
+        for _ in range(2):
+            bot, fake = self.bot()
+            bot.run(once=True)
+        posts = self.posts(fake)
+        self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", posts[0])
+        self.assertIn("the last one: agentCheckIn refused.", posts[0])
+        self.assertNotIn("identity not active", posts[0])
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = {"ok": False, "message": "paused by operator"}
+        bot, fake = self.bot()
+        bot.run(once=True)
+        self.assertEqual(self.posts(fake), [])  # paused: neither trouble nor back to normal
+        self.assertEqual(bot.state["errors"]["loop"]["count"], 2)
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = LINKED
+        self.answers[(OPEN_AGENTS, "agentBeginTurn")] = {"ok": False, "message": "a run is still open"}
+        bot, fake = self.bot()
+        bot.run(once=True)
+        self.assertEqual(bot.state["errors"]["loop"]["count"], 3)  # a declined turn is no recovery either
+
+    def test_refusal_words_never_reach_the_channel(self) -> None:
+        self.assertEqual(release_bot.error_reason(CallError("postMessage refused: card 4111 declined")),
+                         "postMessage refused")
+        self.assertEqual(release_bot.error_reason(CallError("x: y", safe="listMentions failed (dfx exited 1)")),
+                         "listMentions failed (dfx exited 1)")
+        self.assertEqual(release_bot.error_reason(ValueError("anything")), "ValueError")
+
+    def test_a_failing_check_in_is_counted_by_the_loop(self) -> None:
+        def down(_args: str) -> Any:
+            raise CallError("agentCheckIn failed: connection refused", safe="agentCheckIn failed (dfx exited 1)")
+
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = down
+        for _ in range(2):
+            bot, fake = self.bot()
+            bot.run(once=True)
+        self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", self.posts(fake)[0])
 
 
 class SetupTest(unittest.TestCase):

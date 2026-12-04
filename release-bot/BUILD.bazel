@@ -5,7 +5,7 @@ load("@//tools/python:py_oci_image.bzl", "py_oci_image")
 
 py_library(
     name = "release_bot_lib",
-    srcs = ["hook.py", "notes.py", "release.py", "release_bot.py", "think.py", "weekly.py"],
+    srcs = ["hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "think.py", "weekly.py"],
     imports = ["."],
     tags = ["typecheck"],
 )
@@ -13,7 +13,7 @@ py_library(
 py_binary(
     name = "release-bot",
     main = "release_bot.py",
-    srcs = ["hook.py", "notes.py", "release.py", "release_bot.py", "think.py", "weekly.py"],
+    srcs = ["hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "think.py", "weekly.py"],
     # release_bot.py imports weekly as a top-level module; the binary
     # doesn't put its own directory on sys.path otherwise.
     imports = ["."],
@@ -56,6 +56,14 @@ py_test(
     name = "notes_test",
     srcs = ["test_notes.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
     main = "test_notes.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+py_test(
+    name = "lookups_test",
+    srcs = ["test_lookups.py", "test_notes.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
+    main = "test_lookups.py",
     tags = ["typecheck"],
     deps = [":release_bot_lib"],
 )
