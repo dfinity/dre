@@ -182,5 +182,6 @@ def events(rollouts: list[dict[str, Any]], seen: dict[str, Any], now: dt.datetim
                     held.pop(sid)
         fresh = [(k, t) for k, t in mine if k not in said]
         out.extend(fresh)
-        record[name] = {"state": state, "held": held, "said": (said + [k for k, _ in fresh])[-50:]}
+        # Every key for the rollout's lifetime: recent() drops the whole record once the rollout is old.
+        record[name] = {"state": state, "held": held, "said": said + [k for k, _ in fresh]}
     return out, record

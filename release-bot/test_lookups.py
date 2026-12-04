@@ -147,6 +147,24 @@ class LookupsTest(unittest.TestCase):
         bad, failed = self.run_lookup("alerts", {"subnet": 'x"} or vector(1)'}, opener=opener)
         self.assertTrue(failed)  # nothing but a subnet id goes into the query
 
+    def test_a_range_query_is_refused_with_a_way_out(self) -> None:
+        def opener(req: Any, timeout: float = 0) -> io.BytesIO:
+            return io.BytesIO(json.dumps({"status": "success", "data": {"resultType": "matrix", "result": [
+                {"metric": {"ic_subnet": "io67a"}, "values": [[1, "1"], [2, "2"]]}]}}).encode())
+        out, failed = self.run_lookup("metrics", {"query": "ic_replica_info[5m]"}, opener=opener)
+        self.assertTrue(failed)
+        self.assertIn("the query returned a matrix, not a single value per series", out)
+        self.assertIn("max_over_time(x[5m])", out)
+
+    def test_alerts_keep_their_own_durations(self) -> None:
+        a = {"alertname": "IC_Replica_Down", "severity": "page", "ic_subnet": "io67a-xyz", "instance": "n1"}
+        b = {**a, "instance": "n2"}
+        opener = self.victoria({"ALERTS_FOR_STATE": [{"metric": a, "value": [1, "300"]}, {"metric": b, "value": [1, "3600"]}],
+                                "ALERTS{": [{"metric": {**a, "__name__": "ALERTS", "alertstate": "firing"}, "value": [1, "1"]},
+                                            {"metric": {**b, "__name__": "ALERTS", "alertstate": "firing"}, "value": [1, "1"]}]}, [])
+        out, _ = self.run_lookup("alerts", {}, opener=opener)
+        self.assertEqual(sorted(r["firing_for"] for r in out["firing"]), ["5 min", "60 min"])
+
     def test_metrics_are_capped(self) -> None:
         rows = [{"metric": {"ic_active_version": f"{i:040x}"}, "value": [1, str(i)]} for i in range(35)]
         out, failed = self.run_lookup("metrics", {"query": "count by (ic_active_version) (ic_replica_info)"},
@@ -397,6 +415,13 @@ class BotLookupsTest(BotHarness):
                        {"ok": True, "message": "ok", "body": "not json"}]
         self.assertEqual(self.ask(self.bot(), "status?"), "from the facts")
         self.assertEqual((len(self.requests), len(self.thoughts)), (2, 1))
+
+    def test_a_prose_answer_is_kept_as_the_reply(self) -> None:
+        prose = "The rollout is complete: 46 subnets on eb830948. Ask @Pietro for the next one."
+        self.script = [{"ok": True, "message": "ok", "body": json.dumps({"content": [
+            {"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": prose}]})}]
+        self.assertEqual(self.ask(self.bot(), "is it done?"),
+                         "The rollout is complete: 46 subnets on eb830948. Ask Pietro for the next one.")  # no pings
 
     def test_a_text_answer_is_read_like_agent_thinks(self) -> None:
         self.script = [{"ok": True, "message": "ok", "body": json.dumps(

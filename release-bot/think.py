@@ -209,6 +209,15 @@ def parse_instruction(text: str) -> dict[str, Any]:
     return parse_choice(json_object(text) or {})
 
 
+def parse_text_answer(text: str) -> dict[str, Any]:
+    """An answer given as text instead of the `answer` tool: a JSON action, as from agentThink, or else
+    the text itself as a reply that changes nothing (action "none")."""
+    choice = parse_instruction(text)
+    if choice["action"] == "none" and not choice.get("reply") and text.strip() and json_object(text) is None:
+        return {"action": "none", "reply": clean(text, MAX_REPLY_CHARS)}
+    return choice
+
+
 def parse_choice(data: Any) -> dict[str, Any]:
     """The chosen action, from a JSON object (the `answer` tool's input), checked."""
     if not isinstance(data, dict):
