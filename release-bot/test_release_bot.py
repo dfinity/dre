@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import tempfile
@@ -11,6 +12,7 @@ from typing import Any
 from unittest import mock
 
 import release_bot
+import weekly
 from release_bot import (
     ALLOWED_METHODS,
     EXPECTED_MEMBER,
@@ -298,7 +300,10 @@ class FailureTest(unittest.TestCase):
         bot.run(once=True)  # must not raise
         # Neither memory nor disk moved past the mention that was never journaled.
         self.assertEqual(bot.state["mentionsSinceNs"], 1000)
-        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state.pop("errors")["loop"]["count"], 1)  # counted; one failure isn't said
+        self.assertEqual(state, {"mentionsSinceNs": 1000})
+        self.assertNotIn("postMessage", fake.methods())
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
         self.assertIn("retrying in 60s", logs[-1])
 
@@ -311,7 +316,9 @@ class FailureTest(unittest.TestCase):
         bot, fake, logs = make_bot(answers, self.dir)
         bot.run(once=True)
         self.assertEqual(bot.state["mentionsSinceNs"], 1000)
-        self.assertEqual(state_file.read_text(), '{"mentionsSinceNs": 1000}')
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state.pop("errors")["loop"]["count"], 1)
+        self.assertEqual(state, {"mentionsSinceNs": 1000})
         self.assertNotIn("agentHeartbeat", fake.methods())
         self.assertEqual(fake.methods()[-1], "agentEndTurn")
         self.assertIn("journalAppend refused", logs[-1])
@@ -790,9 +797,105 @@ class ReplyTest(unittest.TestCase):
         self.assertIn("postMessage refused: rate limited", journal)
         # MSG-1 went out and stays committed; MSG-2 is retried next turn.
         self.assertEqual(bot.state["mentionsSinceNs"], 1001)
-        self.assertEqual(json.loads((self.dir / "state.json").read_text()),
-                         {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"],
-                          "inflight": {"id": "MSG-2", "botMessages": 0}})
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state.pop("errors")["turn"]["count"], 1)
+        self.assertEqual(state, {"mentionsSinceNs": 1001, "handledAtCursor": ["MSG-1"],
+                                 "inflight": {"id": "MSG-2", "botMessages": 0}})
+
+
+class ErrorAlertTest(unittest.TestCase):
+    """When part of the bot keeps failing, the channel hears it once a day, and again when it works."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        self.when = dt.datetime(2026, 12, 4, 10, 5, tzinfo=dt.timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def bot(self) -> tuple[Bot, FakeCanisters]:
+        fake = FakeCanisters(self.answers)
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 1_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", now=lambda: self.when)
+        bot.load_state()
+        return bot, fake
+
+    @staticmethod
+    def posts(fake: FakeCanisters) -> list[str]:
+        return [args for _, m, args in fake.calls if m == "postMessage"]
+
+    def test_the_second_failure_in_a_row_is_said_once_a_day_and_the_recovery_too(self) -> None:
+        bot, fake = self.bot()
+        github_down = weekly.GitHubError("GitHub GET repos/dfinity/ic/git/matching-refs/heads/rc--2026-12-03_: "
+                                         "HTTP 502", 502)
+        bot.trouble("weekly", github_down)
+        self.assertEqual(self.posts(fake), [])  # one failure: quiet
+        bot.trouble("weekly", github_down)
+        bot.trouble("weekly", github_down)
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 1)  # said once, not at every failure
+        self.assertIn("Heads-up: I'm hitting errors in the weekly release step (the thread, base and the "
+                      "release notes): 2 failures in a row since 2026-12-04 10:05 UTC, the last one: GitHub GET "
+                      "repos/dfinity/ic/git/matching-refs/heads/rc--2026-12-03_: HTTP 502.", posts[0])
+        self.assertIn(', "", vec {}', posts[0])  # a message of its own
+        bot.trouble_over("weekly")
+        self.assertIn("Back to normal: the weekly release step (the thread, base and the release notes) is "
+                      "working again, after failing since 2026-12-04 10:05 UTC.", self.posts(fake)[1])
+        self.assertEqual(bot.state["errors"], {})
+
+    def test_a_blip_that_clears_is_never_said(self) -> None:
+        bot, fake = self.bot()
+        bot.trouble("turn", CallError("listMentions failed: timeout", safe="listMentions failed"))
+        bot.trouble_over("turn")
+        self.assertEqual(self.posts(fake), [])
+        bot.trouble_over("turn")  # nothing to forget: no state write either
+        self.assertEqual(self.posts(fake), [])
+
+    def test_a_new_day_says_it_again(self) -> None:
+        bot, fake = self.bot()
+        for _ in range(3):
+            bot.trouble("loop", CallError("agentCheckIn failed: x", safe="agentCheckIn failed (dfx exited 1)"))
+        self.when += dt.timedelta(days=1)
+        bot.trouble("loop", CallError("agentCheckIn failed: x", safe="agentCheckIn failed (dfx exited 1)"))
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 2)
+        self.assertIn("4 failures in a row since 2026-12-04 10:05 UTC, the last one: agentCheckIn failed "
+                      "(dfx exited 1)", posts[1])
+
+    def test_quiet_while_replies_are_off(self) -> None:
+        with mock.patch.object(release_bot, "REPLY", False):
+            bot, fake = self.bot()
+            for _ in range(3):
+                bot.trouble("turn", CallError("x"))
+            bot.trouble_over("turn")
+        self.assertEqual(self.posts(fake), [])
+
+    def test_a_failing_weekly_step_is_counted_by_the_turn(self) -> None:
+        def broken() -> str:
+            raise weekly.GitHubError("GitHub GET repos/dfinity/ic/pulls/1: HTTP 403", 403)
+
+        with mock.patch.object(release_bot, "THREAD", True), mock.patch.object(release_bot, "REPLY", True):
+            for _ in range(2):
+                bot, fake = self.bot()
+                bot.weekly_turn = broken  # type: ignore[method-assign]
+                bot.turn()
+            self.assertIn("errors in the weekly release step", self.posts(fake)[0])
+            bot, fake = self.bot()
+            bot.weekly_turn = lambda: ""  # type: ignore[method-assign]
+            bot.turn()
+            self.assertIn("Back to normal: the weekly release step", self.posts(fake)[0])
+
+    def test_a_failing_check_in_is_counted_by_the_loop(self) -> None:
+        def down(_args: str) -> Any:
+            raise CallError("agentCheckIn failed: connection refused", safe="agentCheckIn failed (dfx exited 1)")
+
+        self.answers[(OPEN_AGENTS, "agentCheckIn")] = down
+        for _ in range(2):
+            bot, fake = self.bot()
+            bot.run(once=True)
+        self.assertIn("errors in my check-in with Open Agents: 2 failures in a row", self.posts(fake)[0])
 
 
 class SetupTest(unittest.TestCase):

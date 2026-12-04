@@ -105,6 +105,16 @@ AI_BUDGET_ALERT = ("Heads-up: I've used up today's AI budget in Open Agents ({de
 AI_DOWN_ALERT = ("Heads-up: my AI isn't answering right now ({detail}), so I can't work out requests here, "
                  "and automatic steps that DRE's standing instructions must allow wait. Everything else "
                  "carries on, and I'll keep trying. DRE can check the Release Agent in Open Agents.")
+# Said in RELEASE_CHANNEL when part of the bot keeps failing (Bot.trouble), and when it works again.
+ERROR_ALERT_AFTER = 2  # failures in a row: a single blip stays quiet
+TROUBLE_WHAT = {
+    "weekly": "the weekly release step (the thread, base and the release notes)",
+    "turn": "my regular turn",
+    "loop": "my check-in with Open Agents",
+}
+ERROR_ALERT = ("Heads-up: I'm hitting errors in {what}: {count} failures in a row since {since} UTC, the "
+               "last one: {reason}. I keep retrying. DRE can look at my logs in dm1-dre1.")
+RECOVERED_ALERT = "Back to normal: {what} is working again, after failing since {since} UTC."
 BUDGET_RE = re.compile(r"daily (?:call|token) budget exhausted \([^)]*\)")
 HTTP_RE = re.compile(r"provider returned HTTP (\d{3})")
 # Read-only lookups before answering DRE (lookups.py): on unless RELEASE_BOT_LOOKUPS=0.
@@ -214,6 +224,13 @@ def journal_reason(exc: Exception) -> str:
     if isinstance(exc, CallError):
         return exc.safe[:200]
     return type(exc).__name__
+
+
+def error_reason(exc: Exception) -> str:
+    """What the channel may hear about a failure: which call failed and how, never message text."""
+    if isinstance(exc, weekly.GitHubError):
+        return str(exc)[:200]  # method, path without its query, and the HTTP status or error type
+    return journal_reason(exc)
 
 
 def candid_text(value: str) -> str:
@@ -763,11 +780,46 @@ class Bot:
         said[kind] = day
         self.state["aiAlerts"] = said
         self.save_state()  # recorded before it is said: at worst it's never said, never twice
-        try:
-            self.post((AI_BUDGET_ALERT if kind == "budget" else AI_DOWN_ALERT).format(detail=detail))
-        except CallError as post_exc:
-            self.log(f"AI alert not posted: {post_exc.safe}")
+        self.alert((AI_BUDGET_ALERT if kind == "budget" else AI_DOWN_ALERT).format(detail=detail))
         return kind
+
+    def alert(self, text: str) -> None:
+        """A message of its own in RELEASE_CHANNEL; a failure to post is logged, never raised."""
+        try:
+            self.post(text)
+        except Exception as exc:  # the trouble may be Open Messaging itself
+            self.log(f"Alert not posted: {journal_reason(exc)}")
+
+    def trouble(self, kind: str, exc: Exception) -> None:
+        """Count a failure of `kind` (TROUBLE_WHAT); the channel hears of it from ERROR_ALERT_AFTER in a row.
+
+        Once a day per kind, saved before it is said. A blip that clears by
+        itself stays quiet.
+        """
+        errors = dict(self.state.get("errors") or {})
+        e = dict(errors.get(kind) or {"count": 0, "since": f"{self.now():%Y-%m-%d %H:%M}"})
+        e["count"] = int(e.get("count", 0)) + 1
+        day = self.now().date().isoformat()
+        say = REPLY and e["count"] >= ERROR_ALERT_AFTER and e.get("said") != day
+        if say:
+            e["said"] = day
+        errors[kind] = e
+        self.state["errors"] = errors
+        self.save_state()
+        if say:
+            self.alert(ERROR_ALERT.format(what=TROUBLE_WHAT[kind], count=e["count"], since=e["since"],
+                                          reason=error_reason(exc)))
+
+    def trouble_over(self, kind: str) -> None:
+        """`kind` worked: forget its failures, and if the channel heard of them, say it works again."""
+        errors = dict(self.state.get("errors") or {})
+        e = errors.pop(kind, None)
+        if e is None:
+            return
+        self.state["errors"] = errors
+        self.save_state()
+        if e.get("said") and REPLY:
+            self.alert(RECOVERED_ALERT.format(what=TROUBLE_WHAT[kind], since=e.get("since", "?")))
 
     def decide(self, m: dict[str, Any], w: dict[str, Any], rules: list[str]) -> dict[str, Any]:
         """What the AI makes of a DRE operator's message: think.parse_choice's checked action.
@@ -1372,11 +1424,13 @@ class Bot:
         if weekly_on:
             try:
                 weekly_note = self.weekly_turn()
+                self.trouble_over("weekly")
             except Exception as exc:  # GitHub or a canister call failed: mentions still go on
                 self.state = dict(self.committed)
                 self.log(f"Weekly thread failed: {str(exc)[:300]}")
                 weekly_note = f"skipped this turn ({journal_reason(exc)})"
                 hold_thread_mentions = True
+                self.trouble("weekly", exc)
         # Only while the weekly thread is on does it own its threads' mentions:
         # this week's, and the closed ones of earlier weeks.
         weekly_roots: set[str] = set()
@@ -1490,12 +1544,14 @@ class Bot:
             try:
                 note = self.turn()
                 kind = "turn"  # Open Agents accepts turn|alert|error|heartbeat|proposal
+                self.trouble_over("turn")
             except Exception as exc:  # report, never crash the loop
                 self.state = dict(self.committed)
                 # Full detail in the runner's own log; the journal gets no response data.
                 self.log(f"Turn failed: {str(exc)[:300]}")
                 note = f"turn failed: {journal_reason(exc)}"
                 kind = "error"
+                self.trouble("turn", exc)
             # Who asked for which action, by member id, until a row records it:
             # kept on disk with each instruction's effect, so a failed turn or a
             # refused row still gets it journaled next time. Never the message text.
@@ -1591,10 +1647,12 @@ class Bot:
                         self.iteration(heartbeat=False, next_run_ns=due_ns)
                     failures = 0
                     backoff = None
+                    self.trouble_over("loop")
                 except Exception as exc:  # a transient failure must not stop the runner
                     failures += 1
                     backoff = min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
                     self.log(f"Iteration failed ({failures} in a row), retrying in {backoff}s: {str(exc)[:300]}")
+                    self.trouble("loop", exc)
                 # Measured from when the attempt ended: slow calls don't eat the wait.
                 after = self.clock()
                 last_turn = after

@@ -22,6 +22,7 @@ Guardrails:
 - **No loops.** It answers people only (`M-…` authors), never agents, integrations or itself, and its replies mention no one.
 - **Bounded.** At most 5 replies a turn; the rest wait for the next turn.
 - **No duplicates.** The cursor is saved as soon as a reply is out, so a later failure in the turn can't send it twice.
+- **Says when it's failing.** When the weekly release step, a turn, or the check-in with Open Agents fails twice in a row, it says so in `#eng-release` in a message of its own: which part, since when, and the last error (which call failed and how, never message text). Once a day for each part; when that part works again, it says that too. A single failure that clears by itself stays quiet.
 - **Off switches.** Pause the agent in Open Agents, or set `RELEASE_BOT_REPLY=0` to read and report without posting.
 
 It calls the AI only for DRE's instructions (below), never votes, merges or submits proposals. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
