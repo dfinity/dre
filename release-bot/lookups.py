@@ -359,6 +359,13 @@ class Lookups:
                 out.append((str(m.get("alertname")), sid, seconds))
         return out
 
+    def mainnet_subnets(self, prefix: str) -> list[str]:
+        """The IC mainnet subnets with replicas whose id starts with `prefix`, from the replicas' own metrics."""
+        if not SUBNET_RE.match(prefix):
+            raise ValueError("not a subnet id")
+        rows = self.promql(f'count by (ic_subnet) (ic_replica_info{{ic_subnet=~"{prefix}.*"}})')
+        return sorted({str((r.get("metric") or {}).get("ic_subnet", "")) for r in rows} - {""})
+
     def gate_alerts(self, subnet_id: str) -> list[str]:
         """The alerts holding `subnet_id` in the rollout, by the gate's own query: their names."""
         if not SUBNET_RE.match(subnet_id):
