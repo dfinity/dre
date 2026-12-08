@@ -296,18 +296,27 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("already has an upgrade", self.ask("qj5wi"))  # Airflow has the run: reused, counted once
         self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 1)
 
-    def test_a_start_time_later_on(self) -> None:
-        text = self.ask("qj5wi", start="2026-12-07T18:00:00Z")
-        self.assertIn("Started the upgrade to GuestOS d3a3e2bb from Mon 07 Dec 18:00 UTC for qj5wi", text)
-        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-9"]["start_time"], "2026-12-07T18:00:00Z")
-        past = self.ask("pae4o", start="2026-12-01T06:00:00Z", mid="MSG-10")  # a past time means now
+    def test_upgrades_start_now_only(self) -> None:
+        # A run waiting for a later time wouldn't notice the rollout being paused meanwhile.
+        self.assertIn("I only start upgrades right away", self.ask("qj5wi", start="2026-12-07T18:00:00Z"))
+        self.assertEqual(self.airflow.runs, {})
+        soon = self.ask("qj5wi", start="2026-12-07T10:03:00Z", mid="MSG-10")  # within 5 minutes: now
+        self.assertIn("d3a3e2bb now for qj5wi", soon)
+        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-10"]["start_time"], "2026-12-07T10:00:00Z")
+        past = self.ask("pae4o", start="2026-12-01T06:00:00Z", mid="MSG-11")  # a past time means now
         self.assertIn("d3a3e2bb now for pae4o", past)
-        # The one-subnet DAG's runs time out after 12 hours, waiting included.
-        self.assertIn("I start upgrades at most 10 hours ahead", self.ask("qj5wi", start="2026-12-08T06:00:00Z", mid="MSG-11"))
         # A time given but unreadable is not "now".
         self.assertEqual(self.ask("qj5wi", start="2026-12-09T25:00:00Z", mid="MSG-12"),
                          "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC.")
         self.assertEqual(len(self.airflow.runs), 2)
+
+    def test_a_subnet_with_a_run_to_another_version_waits_for_dre(self) -> None:
+        self.airflow.runs["someone__qj5wi"] = {"subnet_id": QJ5WI, "git_revision": "c" * 40, "simulate": False}
+        text = self.ask("qj5wi", "pae4o")
+        self.assertIn("qj5wi already has an upgrade to GuestOS cccccccc on its way, not d3a3e2bb; DRE please settle "
+                      "that run first", text)
+        self.assertIn("for pae4o (moved up from batch 2", text)
+        self.assertEqual(sorted(c["subnet_id"] for c in self.airflow.runs.values()), [PAE4O, QJ5WI])
 
     def test_a_subnet_the_plan_gives_its_own_revision_gets_that_one(self) -> None:
         self.rollouts[0]["batches"]["2"]["subnets"][0]["git_revision"] = "a" * 40
@@ -342,8 +351,8 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertEqual(self.airflow.runs, {})
 
     def test_another_message_for_a_subnet_on_its_way_reuses_that_run(self) -> None:
-        self.assertIn("Started the upgrade", self.ask("qj5wi", start="2026-12-07T18:00:00Z"))
-        text = self.ask("qj5wi", "pae4o", start="2026-12-07T18:00:00Z", mid="MSG-20")
+        self.assertIn("Started the upgrade", self.ask("qj5wi"))
+        text = self.ask("qj5wi", "pae4o", mid="MSG-20")
         self.assertIn("for pae4o (moved up from batch 2", text)
         self.assertIn(f"qj5wi already has an upgrade to GuestOS d3a3e2bb on its way: {airflow.BASE}", text)
         self.assertEqual(sorted(c["subnet_id"] for c in self.airflow.runs.values()), [PAE4O, QJ5WI])

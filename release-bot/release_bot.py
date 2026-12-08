@@ -138,9 +138,9 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
 UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
 MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all requests together
-# How far ahead a start may be asked for: the one-subnet DAG's runs time out after 12 hours
-# (dagrun_timeout in dre-airflow), waiting for their start time included.
-UPGRADE_AHEAD_MAX = dt.timedelta(hours=10)
+# Upgrades start now: a run waiting for a later start time would submit its proposal even if the
+# rollout were paused meanwhile (the one-subnet DAG doesn't look). A start this close counts as now.
+UPGRADE_AHEAD_MAX = dt.timedelta(minutes=5)
 # A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
 BATCH_SOON = dt.timedelta(minutes=30)
 # Subnets the bot never upgrades outside the rollout, and why: the NNS subnet goes last and with
@@ -1649,9 +1649,8 @@ class Bot:
         if choice.get("start"):
             asked = dt.datetime.fromisoformat(choice["start"])
             if asked - now > UPGRADE_AHEAD_MAX:
-                return ("I start upgrades at most 10 hours ahead (Airflow's run would time out waiting longer); "
-                        "please ask closer to the time.")
-            start = max(asked, now)
+                return ("I only start upgrades right away: a run waiting for a later time wouldn't notice if the "
+                        "rollout were paused meanwhile. Please ask me again at that time.")
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
         todo: list[tuple[str, str, str]] = []  # (subnet id, its GuestOS revision, where it stands in the plan)
         said: list[str] = []
@@ -1718,6 +1717,14 @@ class Bot:
             queued = {(str((x.get("conf") or {}).get("subnet_id")), str((x.get("conf") or {}).get("git_revision"))):
                       str(x.get("dag_run_id", "")) for x in af.unfinished_runs()
                       if (x.get("conf") or {}).get("simulate") is False}  # a simulation upgrades nothing
+            # A subnet with an unfinished run to another version: a second run could later propose going back.
+            busy = {sid_: (rev_, run_) for (sid_, rev_), run_ in queued.items()}
+            for sid, sub_rev, _ in list(todo):
+                if sid in busy and busy[sid][0] != sub_rev:
+                    said.append(f"{sid[:5]} already has an upgrade to GuestOS {busy[sid][0][:8]} on its way, not "
+                                f"{sub_rev[:8]}; DRE please settle that run first: "
+                                f"{airflow.run_page(airflow.DEPLOY_DAG, busy[sid][1])}")
+                    todo.remove((sid, sub_rev, _))
             # Today's runs of mine, from Airflow too (finished ones included): a lost state can't lift the cap.
             midnight = dt.datetime.combine(now.date(), dt.time(), tzinfo=dt.timezone.utc)
             for run_id in af.runs_since(midnight):
@@ -1726,6 +1733,8 @@ class Bot:
         except airflow.AirflowError as exc:
             self.log(f"Upgrade not started: {exc}")
             return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
+        if not todo:
+            return " ".join(said)
         new = [sid for sid, sub_rev, _ in todo if (sid, sub_rev) not in queued]  # only these start a run
         if len(started.get(day, [])) + len(new) > MAX_UPGRADES_PER_DAY:
             return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
