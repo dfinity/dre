@@ -85,6 +85,14 @@ py_test(
 )
 
 py_test(
+    name = "upgrades_test",
+    srcs = ["test_upgrades.py", "test_pause.py", "test_rollouts.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
+    main = "test_upgrades.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+py_test(
     name = "hook_test",
     srcs = ["test_hook.py", "test_release_bot.py"],
     main = "test_hook.py",

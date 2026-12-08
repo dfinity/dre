@@ -25,7 +25,7 @@ Guardrails:
 - **Says when it's failing.** When the weekly release step, a turn, or the check-in with Open Agents fails twice in a row, it says so in `#eng-release` in a message of its own: which part, since when, and the last error (which call failed and how, never message text). Once a day for each part; when that part works again, it says that too. A single failure that clears by itself stays quiet.
 - **Off switches.** Pause the agent in Open Agents, or set `RELEASE_BOT_REPLY=0` to read and report without posting.
 
-It calls the AI only for DRE's instructions (below), never votes, merges or submits proposals. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
+It calls the AI only for DRE's instructions (below) and never votes. It merges and starts only what the sections below describe: the base PR, the release notes PRs, and one-subnet upgrades an operator asks for. Every canister method it may call is listed in `ALLOWED_METHODS`, and anything else is refused before dfx runs; `postMessage` is called only for a thread reply in `#eng-release`. Mentions are untrusted data: the journal gets message ids and counts, never their text.
 
 ## The weekly feature-build thread (off by default)
 
@@ -82,6 +82,18 @@ The rollout's own gate holds a subnet while page alerts fire on it right after i
 
 It needs `RELEASE_BOT_PAUSE=1` and an Airflow login in the file `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` (the `release-bot-airflow` secret). Airflow's API takes only login sessions, so the bot logs in the way the rollout dashboard does: the login page's CSRF token, the form, then the API with the session cookie. Without either, it still says the alert, and that it couldn't pause. The credentials are never logged or said.
 
+## Upgrading a subnet outside the rollout (off by default)
+
+With `RELEASE_BOT_UPGRADES=1` and the Airflow login (the same `release-bot-airflow` secret as pausing), an operator can ask the bot to upgrade subnets sooner than their batch, or ones the week's rollout plan doesn't have (a subnet created after Sunday's plan): "please upgrade pae4o and qj5wi today". The AI names the subnets (`upgrade_subnets`); the code decides and acts:
+
+- The version is always the GuestOS revision of the rollout in progress, read from the rollout dashboard, never one from the message. No rollout in progress: nothing to upgrade to.
+- A subnet is found in the rollout's plan by its id or prefix, or else on IC mainnet by its replicas' `ic_replica_info` (`victoria.mainnet`); an ambiguous or unknown one is said, not guessed.
+- Left alone, each said: a subnet its batch already upgraded or started on, one whose batch starts within 30 minutes of the asked time anyway, and the NNS subnet (DRE's).
+- Not while `rollout_ic_os_to_mainnet_subnets` is paused (by DRE, or by the bot for an alert), nor while `deploy_ic_os_to_mainnet_subnet` is paused; not when DRE's standing instructions say no (asked as for the other automatic steps; fails closed); at most 6 subnets a day, at most 3 a message, starting now or at most 7 days ahead.
+- For each subnet it starts a run of dre-airflow's `deploy_ic_os_to_mainnet_subnet` (`simulate` off, the run named after the message, so the same message never starts it twice). That DAG waits for the version's election and the start time, submits the subnet's proposal unless one exists, asks DRE to vote, and waits for the upgrade and for the subnet's alerts to clear, as a batch does. The rollout's own batch then finds the proposal (`CreateSubnetUpdateProposalIdempotently`) and doesn't submit another.
+
+DRE still votes on every proposal. The answer in the thread names each subnet, where it stood in the plan, and its Airflow run.
+
 ## DRE's instructions
 
 Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI to map the message to one action, then does it with its own checks:
@@ -93,7 +105,10 @@ Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instru
 | `hold_base` / `resume_base` | stops or restarts the base step for this week |
 | `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
 | `check_prs` | the weekly PR check |
-| `none` | a short answer |
+| `upgrade_subnets` | upgrades the named subnets outside the rollout's batches (above), with its own checks |
+| `none` | a short answer; for a change none of the actions makes, it says so plainly and who can make it |
+
+A mention written as a reply in a thread comes with the thread: the AI gets the earlier messages (the last 8, each cut to 400 characters, with their authors' member ids), quoted as data like the mention, so "@Release Agent check this" under someone's request means that request. Messages after the mention, and deleted ones, are left out.
 
 Before it answers, the AI can look things up (`lookups.py`), as tools of `agentThinkChat`: the NNS proposals that elect IC OS versions (from the ICP dashboard's public API), where each of the week's release notes stands, Release Testing, `release-index.yaml`, the day's `rc--` branches, PRs in `dfinity/dre` and `dfinity/ic`, the IC OS rollouts (from the rollout dashboard), the alerts firing on IC mainnet and one PromQL query at a time (from `victoria.mainnet`, the metrics Airflow's rollout gate reads), and an IC node's recent log lines (from the read-only Elasticsearch ingress). None of these needs a credential. Asked "have the proposals been submitted?", it checks the NNS and answers with the proposal numbers. Lookups only read; the code runs them and hands the results back, and the AI ends by naming one action, which the code checks as before. Each step is one AI call, metered against the agent's daily budget: at most 5 per message, and the last one must answer.
 
@@ -135,6 +150,7 @@ Environment variables:
 | `RELEASE_BOT_ROLLOUTS` | `0` | `1` says in `#eng-release` when a rollout starts, is held by alerts, fails or finishes |
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
 | `RELEASE_BOT_PAUSE` | `0` | `1` pauses the rollout on a new page alert on a subnet it upgraded (needs the credentials file) |
+| `RELEASE_BOT_UPGRADES` | `0` | `1` lets operators ask for subnets to be upgraded outside the rollout's batches (needs the credentials file) |
 | `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` | `/var/run/release-bot-airflow/credentials` | Airflow login: `user:password`, two lines, `username=`/`password=` lines, or JSON |
 | `RELEASE_BOT_AIRFLOW_URL` | `https://airflow.dm1-dre1.dfinity.network` | Airflow's webserver |
 | `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |
@@ -159,6 +175,7 @@ The deployment for `dm1-dre1` is `bases/apps/release-bot` in `dfinity-ops/k8s`.
 
 - **Security sign-off on AI use** before `RELEASE_BOT_OPERATORS` is set in the deployment. With it empty, no turn calls `agentThink`: standing instructions can only be added through it.
 - **A GitHub token** for `dfinity/dre` (contents and pull requests: write), so the base step opens its PR instead of asking DRE to.
+- **Airflow permission to start runs** for `upgrade_subnets`: the `release-bot-airflow` login must be allowed to create DAG runs of `deploy_ic_os_to_mainnet_subnet` (pausing only needed to edit DAGs). Without it the bot says the start failed (HTTP 403) and that DRE can start it by hand.
 - The request tools: confirming a build in the thread and opening the `feature-builds.yaml` PR. Until then the weekly thread only informs, and DRE confirms.
 
 The Open Messaging grant is in place (approved 2026-12-02): the agent is a member of `#eng-release` and sees no other channel.

@@ -134,6 +134,15 @@ ROLLOUT_CHECK_S = 60  # between looks at the dashboard while waiting for news
 # Pausing the rollout (airflow.py, rollouts.pause_reason): off unless RELEASE_BOT_PAUSE=1, and only
 # with the Airflow credentials file. Without either, the bot says the alert and that it can't pause.
 PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
+# Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
+# upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
+UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
+MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all requests together
+UPGRADE_AHEAD_MAX = dt.timedelta(days=7)  # how far ahead a start may be asked for
+# A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
+BATCH_SOON = dt.timedelta(minutes=30)
+# The NNS subnet is upgraded last and with care: the bot never starts it on its own.
+NNS_SUBNET = "tdb26-jop6k-aogll-7ltgs-eruif-6kk7m-qpktf-gdiqx-mxtrf-vb5e6-eqe"
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -895,7 +904,7 @@ class Bot:
         Raises CallError (LimitReached when the AI used them all without
         answering) if there's no answer.
         """
-        text = str(m.get("text", ""))
+        text = think.with_thread(str(m.get("text", "")), self.earlier_in_thread(m))
         facts = self.facts(w)
         self.chat_calls = 0
         if LOOKUPS and (self.chat_off_until is None or self.now() >= self.chat_off_until):
@@ -910,6 +919,29 @@ class Bot:
                 if self.chat_calls >= think.MAX_STEPS:
                     raise  # the message's last call failed: no further one
         return think.parse_instruction(self.think(think.instruction_prompt(text, facts, rules)))
+
+    def earlier_in_thread(self, m: dict[str, Any]) -> list[tuple[str, str]]:
+        """The thread's messages before `m`, oldest first, as (who, text): empty unless `m` is a reply.
+
+        A mention like "check this" under someone's request means that request: the AI needs it.
+        It's read as data, like the mention. A failed read only loses the context.
+        """
+        root = str(m.get("replyTo") or "")
+        if not root:
+            return []
+        try:
+            thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root)})", query=True)
+        except CallError as exc:
+            self.log(f"Thread not read for context: {str(exc)[:200]}")
+            return []
+        at = to_int(m.get("createdAt", 0))
+        out = []
+        for t in sorted((t for t in thread if isinstance(t, dict)), key=lambda t: to_int(t.get("createdAt", 0))):
+            if t.get("id") == m.get("id") or t.get("deleted") or to_int(t.get("createdAt", 0)) >= at:
+                continue
+            author = str(t.get("author", "?"))
+            out.append(("you (Release Agent)" if author == EXPECTED_MEMBER else author, str(t.get("text", ""))))
+        return out
 
     def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
         """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
@@ -1551,8 +1583,124 @@ class Bot:
             if not rc:
                 return "There's no release candidate for this week yet, so I can't check PRs against it."
             return weekly.answer_text(str(m.get("text", "")), rc, self.github)
+        if action == "upgrade_subnets":
+            return self.upgrade_subnets(choice, str(m.get("id", "")), w)
         return choice.get("reply") or ("I'm not sure what you'd like me to do. I can report status, add or "
-                                       "hold base, check PRs, or keep a standing instruction.")
+                                       "hold base, check PRs, upgrade a subnet outside the rollout's batches, "
+                                       "or keep a standing instruction.")
+
+    def upgrade_subnets(self, choice: dict[str, Any], mid: str, w: dict[str, Any]) -> str:
+        """Upgrade subnets outside the rollout's batches: a run of the one-subnet DAG each. Returns the answer.
+
+        Only to the GuestOS version of the rollout in progress (never one from the message), only
+        subnets on IC mainnet that the rollout hasn't started on, never the NNS subnet, at most
+        MAX_UPGRADES_PER_DAY a day, and only while the rollout isn't paused and DRE's standing
+        instructions allow it. Each run submits its subnet's proposal, which DRE votes on as for a
+        batch; the rollout's own batch then finds that proposal and doesn't submit another. Run ids
+        come from the message, so answering the same message again starts nothing twice.
+        """
+        deploy_page = f"{airflow.BASE}/dags/{airflow.DEPLOY_DAG}/grid"
+        by_hand = f"DRE can start it by hand in Airflow ({deploy_page})."
+        if not UPGRADES:
+            return f"Upgrading subnets outside the rollout's batches is switched off for me (RELEASE_BOT_UPGRADES). {by_hand}"
+        creds = airflow.read_credentials()
+        if creds is None:
+            return f"I have no Airflow access yet, so I can't upgrade subnets. {by_hand}"
+        now = self.now()
+        try:
+            data = rollouts.fetch(self.opener)
+        except rollouts.Unavailable as exc:
+            return f"I couldn't read the rollout dashboard ({exc}), so I haven't started anything. Please ask again shortly."
+        r = rollouts.active(data, now)
+        rev = str(((r or {}).get("conf") or {}).get("git_revision", ""))
+        if r is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
+            return f"There's no rollout in progress, so there's no GuestOS version to upgrade to. {by_hand}"
+        start = now
+        if choice.get("start"):
+            asked = dt.datetime.fromisoformat(choice["start"])
+            if asked - now > UPGRADE_AHEAD_MAX:
+                return "I start upgrades at most 7 days ahead; please ask closer to the time."
+            start = max(asked, now)
+        look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
+        todo: list[tuple[str, str]] = []  # (subnet id, where it stands in the plan)
+        said: list[str] = []
+        for name in choice["subnets"]:
+            found = rollouts.in_plan(r, name)
+            if len(found) > 1:
+                said.append(f"{name} matches more than one subnet; please give more of its id.")
+                continue
+            if found:
+                n, s = found[0]
+                sid = str(s.get("subnet_id", ""))
+                if s.get("state") == "complete":
+                    said.append(f"{sid[:5]} is already upgraded (batch {n}).")
+                    continue
+                if s.get("state") not in rollouts.NOT_STARTED:
+                    said.append(f"{sid[:5]} is already being upgraded in batch {n}.")
+                    continue
+                due = rollouts.when(dict(rollouts.batches(r)).get(n, {}).get("planned_start_time"))
+                if due is not None and due - start <= BATCH_SOON:
+                    said.append(f"{sid[:5]}'s batch {n} starts at {rollouts.short(due)} anyway, so I left it to the rollout.")
+                    continue
+                where = f"moved up from batch {n}, planned for {rollouts.planned(r, n)}"
+            else:
+                try:
+                    ids = look.mainnet_subnets(name)
+                except (lookups.LookupFailed, ValueError) as exc:
+                    said.append(f"I couldn't look {name} up ({exc}).")
+                    continue
+                if len(ids) != 1:
+                    said.append(f"{name} matches more than one subnet; please give more of its id." if ids
+                                else f"I can't find a subnet {name} on IC mainnet.")
+                    continue
+                sid, where = ids[0], "not in the rollout plan"
+            if sid == NNS_SUBNET:
+                said.append("I don't upgrade the NNS subnet outside the rollout; DRE does that.")
+                continue
+            todo.append((sid, where))
+        if not todo:
+            return " ".join(said)
+        day = now.date().isoformat()
+        started = dict(self.state.get("upgrades") or {})
+        if to_int(started.get(day, 0)) + len(todo) > MAX_UPGRADES_PER_DAY:
+            return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
+                    f"{by_hand}")
+        names = ", ".join(sid[:5] for sid, _ in todo)
+        allowed, why = self.rules_allow(f"upgrade subnets {names} to GuestOS {rev[:8]} from {rollouts.short(start)}",
+                                        w, {})
+        if not allowed:
+            return f"DRE's standing instructions don't allow that now: {why}"
+        try:
+            af = airflow.Airflow(*creds, open_=self.airflow_open)
+            if af.dag(airflow.SUBNETS_DAG).get("is_paused"):
+                return ("The rollout is paused in Airflow, so I won't start more upgrades until DRE resumes it "
+                        f"({airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid).")
+            if af.dag(airflow.DEPLOY_DAG).get("is_paused"):
+                return f"The one-subnet upgrade DAG is paused in Airflow, so a run wouldn't start. {by_hand}"
+        except airflow.AirflowError as exc:
+            self.log(f"Upgrade not started: {exc}")
+            return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
+        when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ok: list[str] = []
+        for sid, where in todo:
+            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid[:5]}__{rev[:8]}__{mid}")[:250]
+            conf = {"subnet_id": sid, "git_revision": rev, "start_time": when, "simulate": False}
+            try:
+                fresh = af.trigger(run_id, conf)
+            except airflow.AirflowError as exc:
+                self.log(f"Upgrade of {sid[:5]} not started: {exc}")
+                said.append(f"Starting {sid[:5]} failed ({exc}). {by_hand}")
+                continue
+            if fresh:
+                started[day] = to_int(started.get(day, 0)) + 1
+            ok.append(f"{sid[:5]} ({where}): {airflow.run_page(airflow.DEPLOY_DAG, run_id)}")
+        self.state["upgrades"] = {d: n for d, n in started.items() if d >= (now.date() - dt.timedelta(days=7)).isoformat()}
+        if ok:
+            from_ = "now" if start <= now else f"from {rollouts.short(start)}"
+            said.insert(0, (f"Started the upgrade to GuestOS {rev[:8]} {from_} for " + "; ".join(ok) + ". Each gets "
+                            "its own NNS proposal, which DRE votes on as usual, and the rollout won't propose "
+                            "these subnets again."))
+        return " ".join(said)
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.

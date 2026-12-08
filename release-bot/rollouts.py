@@ -6,8 +6,9 @@ state of every subnet in them, with no credentials. The bot reads it to answer q
 (lookups.py) and to say in #eng-release when a rollout starts, when a subnet is held by
 alerts after its upgrade, when one fails, and when the rollout finishes (Bot.rollout_turn).
 
-Reads only: the bot can't pause or change a rollout. The dashboard's comments are Airflow's
-own task lines ("Task batch_7.wait_until_start_time.0 in state Failed"), cut short.
+Reads only: pausing the rollout and upgrading a subnet outside it go through Airflow (airflow.py).
+The dashboard's comments are Airflow's own task lines ("Task batch_7.wait_until_start_time.0 in
+state Failed"), cut short.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ API = os.environ.get("RELEASE_BOT_ROLLOUT_DASHBOARD",
                      "http://rollout-dashboard.rollout-dashboard.svc.cluster.local/api/v1/rollouts")
 PAGE = "https://rollout-dashboard.dm1-dre1.dfinity.network/"
 ACTIVE_SKIP = {"complete", "failed"}
+# A subnet in these states hasn't been started on by its batch yet: listed, or waiting for its start time.
+NOT_STARTED = {"pending", "waiting"}
 # A subnet still waiting for its alerts to clear this long after the bot first saw it is said.
 HOLD_SAY_S = 20 * 60
 # A rollout dispatched this recently, when the bot first sees it, is announced as started.
@@ -204,6 +207,22 @@ def upgraded(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, tupl
                 if started and s.get("state") == "complete":
                     out[str(s.get("subnet_id", ""))] = (r, n, started)
     return out
+
+
+def active(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any] | None:
+    """The newest recent rollout still in progress, or None."""
+    going = [r for r in recent(rollouts, now) if r.get("state") not in ACTIVE_SKIP]
+    return max(going, key=lambda r: when(r.get("dispatch_time")) or now, default=None)
+
+
+def in_plan(rollout: dict[str, Any], name: str) -> list[tuple[int, dict[str, Any]]]:
+    """The rollout's subnets whose id is `name` or starts with it: (batch, subnet) each."""
+    return [(n, s) for n, s in subnets(rollout) if str(s.get("subnet_id", "")).startswith(name)]
+
+
+def planned(rollout: dict[str, Any], batch: int) -> str:
+    """When a batch of the rollout is planned to start, for people."""
+    return short(when(dict(batches(rollout)).get(batch, {}).get("planned_start_time")))
 
 
 def pause_key_rollout(key: str) -> str:

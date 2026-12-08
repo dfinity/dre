@@ -1,10 +1,13 @@
-"""Pausing the IC OS rollout in Airflow: the bot's one write there.
+"""Pausing the IC OS rollout in Airflow, and starting a one-subnet upgrade: the bot's two writes there.
 
 Airflow's REST API in dm1-dre1 takes only login sessions (the FAB auth manager, no basic
 auth), so the bot logs in the way the rollout dashboard does: the login page's CSRF token,
-then the login form, then API calls with the session cookie. It reads a DAG and pauses it,
-nothing else. Pausing `rollout_ic_os_to_mainnet_subnets` lets a running task finish and starts
-nothing new; a DRE member resumes it in Airflow.
+then the login form, then API calls with the session cookie. It reads a DAG, pauses it, and
+starts a run of the one-subnet DAG, nothing else. Pausing `rollout_ic_os_to_mainnet_subnets` lets
+a running task finish and starts nothing new; a DRE member resumes it in Airflow. A run of
+`deploy_ic_os_to_mainnet_subnet` upgrades one subnet the way a rollout batch does: it waits for the
+version to be elected and for its start time, submits the subnet's proposal unless one exists
+already, waits for DRE's vote and for the subnet's alerts to clear.
 
 The credentials come from a file (the release-bot-airflow secret, a copy of the rollout
 dashboard's login): a URL with them in it ("https://user:password@host/", as the dashboard
@@ -28,6 +31,7 @@ from typing import Any, Callable
 BASE = os.environ.get("RELEASE_BOT_AIRFLOW_URL", "https://airflow.dm1-dre1.dfinity.network").rstrip("/")
 CREDENTIALS_FILE = os.environ.get("RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE", "/var/run/release-bot-airflow/credentials")
 SUBNETS_DAG = "rollout_ic_os_to_mainnet_subnets"
+DEPLOY_DAG = "deploy_ic_os_to_mainnet_subnet"
 CSRF_RE = re.compile(r'name="csrf_token"[^>]*value="([^"]+)"|value="([^"]+)"[^>]*name="csrf_token"')
 
 
@@ -111,8 +115,11 @@ class Airflow:
             raise AirflowError(f"Airflow login: HTTP {status}")
         self.logged_in = True
 
-    def api(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
-        """One REST call with the session; logs in first, and once more if the session expired."""
+    def api(self, method: str, path: str, body: Any = None, conflict_ok: bool = False) -> dict[str, Any]:
+        """One REST call with the session; logs in first, and once more if the session expired.
+
+        With `conflict_ok`, an HTTP 409 (it exists already) is the answer {"conflict": True}.
+        """
         data = json.dumps(body).encode() if body is not None else None
         for attempt in (1, 2):
             if not self.logged_in:
@@ -121,6 +128,8 @@ class Airflow:
             if status in (401, 403) and attempt == 1:
                 self.logged_in = False
                 continue
+            if status == 409 and conflict_ok:
+                return {"conflict": True}
             if status != 200:
                 raise AirflowError(f"Airflow {method} /api/v1{path.split('?')[0]}: HTTP {status}")
             try:
@@ -139,3 +148,18 @@ class Airflow:
         """Pause `dag_id`. True when Airflow says it is paused."""
         out = self.api("PATCH", f"/dags/{dag_id}?update_mask=is_paused", {"is_paused": True})
         return out.get("is_paused") is True
+
+    def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = DEPLOY_DAG) -> bool:
+        """Start a run of `dag_id` named `run_id` with `conf` as its params. True when it started now,
+        False when a run of that name exists already (started before: the same request again)."""
+        out = self.api("POST", f"/dags/{dag_id}/dagRuns", {"dag_run_id": run_id, "conf": conf}, conflict_ok=True)
+        if out.get("conflict"):
+            return False
+        if out.get("dag_run_id") != run_id:
+            raise AirflowError(f"Airflow POST /api/v1/dags/{dag_id}/dagRuns: unexpected answer")
+        return True
+
+
+def run_page(dag_id: str, run_id: str) -> str:
+    """A run's grid page in Airflow, for people."""
+    return f"{BASE}/dags/{dag_id}/grid?dag_run_id={urllib.parse.quote(run_id, safe='')}"
