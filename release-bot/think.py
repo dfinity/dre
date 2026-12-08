@@ -30,17 +30,18 @@ ACTIONS = {
     "add_rule": "remember a standing instruction, checked before every automatic step from now on",
     "remove_rule": "forget a standing instruction, by its number",
     "check_prs": "say whether the dfinity/ic PRs in the message are in this week's release candidate",
-    "upgrade_subnets": "upgrade the named subnets to the GuestOS version of the rollout in progress, outside its "
-                       "batches: to upgrade a subnet sooner than its batch, or one the rollout plan doesn't have "
-                       "(a new subnet). Give their ids or 5-letter prefixes in `subnets`. The upgrades start right "
-                       "away; each one gets its own NNS proposal, which DRE votes on as usual",
+    "reschedule": "change the rollout in progress: put the named subnets in batch `batch` of its plan, moving them "
+                  "from their batch, or adding a subnet the plan doesn't have (a new subnet). Give `subnets` (ids "
+                  "or 5-letter prefixes) and the target `batch` number, from the rollouts lookup. The bot replaces "
+                  "the rollout's Airflow run with one whose plan has the change; DRE still votes on every proposal",
     "none": "just answer: a question, or a change none of the other actions makes. Then say plainly that you "
             "can't do it, and who can (usually DRE)",
 }
 MAX_RULES = 10
 MAX_RULE_CHARS = 200
 MAX_REPLY_CHARS = 700
-MAX_UPGRADE_SUBNETS = 3  # subnets one message may ask to upgrade
+MAX_UPGRADE_SUBNETS = 3  # subnets one message may ask to reschedule
+MAX_BATCHES = 30  # a rollout's batches (dre-airflow's MAX_BATCHES)
 SUBNET_ARG_RE = re.compile(r"^[a-z0-9]{5}(-[a-z0-9]{5}){0,9}(-[a-z0-9]{3})?\Z")
 # Earlier messages of the thread given to the AI with a mention in it: how many, how long each.
 MAX_THREAD_MESSAGES = 8
@@ -48,8 +49,9 @@ MAX_THREAD_MESSAGE_CHARS = 400
 # What the AI is told about requests, in both prompts.
 REQUESTS = """When they ask you to change something, pick the action that makes that change. If no action does
 it, pick none and say so first, plainly, and who can do it: never answer a request for a change with only
-a status report. Pick upgrade_subnets only for a subnet that needs it: if its batch already comes when they
-asked, say so with none."""
+a status report. For reschedule, look the rollout up first and pick the batch that meets what they asked
+(the earliest one still to come, for "as soon as possible"); leave out subnets whose batch already meets it,
+and if none needs moving, say so with none."""
 
 
 def instruction_prompt(message: str, facts: str, rules: list[str]) -> str:
@@ -59,7 +61,7 @@ A DRE operator wrote to you. Pick ONE action from this list:
 {actions}
 
 Answer with only a JSON object, no other text:
-{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for upgrade_subnets>"], "reply": "<your answer to them>"}}
+{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for reschedule>"], "batch": <target batch number, for reschedule>, "reply": "<your answer to them>"}}
 
 {REQUESTS}
 
@@ -99,7 +101,8 @@ ANSWER_TOOL: dict[str, Any] = {
             "rule": {"type": "string", "description": "the instruction, for add_rule"},
             "rule_number": {"type": "integer", "description": "for remove_rule"},
             "subnets": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_UPGRADE_SUBNETS,
-                        "description": "for upgrade_subnets: subnet ids or their 5-letter prefixes"},
+                        "description": "for reschedule: subnet ids or their 5-letter prefixes"},
+            "batch": {"type": "integer", "description": "for reschedule: the batch number to put them in"},
             "reply": {"type": "string", "description": "what they read"},
         },
     },
@@ -351,12 +354,16 @@ def parse_choice(data: Any) -> dict[str, Any]:
         if not isinstance(n, int) or isinstance(n, bool):
             return {"action": "none", "reply": ""}
         out["rule_number"] = n
-    if action == "upgrade_subnets":
+    if action == "reschedule":
         raw = data.get("subnets")
         names = [str(x).strip().lower() for x in raw] if isinstance(raw, list) else []
         if not names or len(names) > MAX_UPGRADE_SUBNETS or not all(SUBNET_ARG_RE.match(n) for n in names):
             return {"action": "none", "reply": ""}
         out["subnets"] = list(dict.fromkeys(names))
+        batch = data.get("batch")
+        if not isinstance(batch, int) or isinstance(batch, bool) or not 1 <= batch <= MAX_BATCHES:
+            return {"action": "none", "reply": ""}
+        out["batch"] = batch
     if action == "none" or data.get("reply"):
         out["reply"] = clean(str(data.get("reply", "")), MAX_REPLY_CHARS)
     return out

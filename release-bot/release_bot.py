@@ -47,6 +47,7 @@ import hook
 import lookups
 import notes
 import release
+import reschedule
 import rollouts
 import think
 import weekly
@@ -147,25 +148,14 @@ WATCH_SKEW_NS = 30 * 10**9
 WATCH_SEEN = 500  # ids kept of the messages already queued
 WATCH_QUEUE = 100  # messages queued at most; the oldest beyond it pass unread
 
-# Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
-# upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
-UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
-MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all requests together
-# A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
-BATCH_SOON = dt.timedelta(minutes=30)
-# Subnets the bot never upgrades outside the rollout, and why: the NNS subnet goes last and with
-# care; the signing subnet and its backup are kept at least a day apart by the rollout's own
-# precondition (WaitForPreconditions in dre-airflow, REL-2675), which the one-subnet DAG lacks.
-NNS_SUBNET = "tdb26-jop6k-aogll-7ltgs-eruif-6kk7m-qpktf-gdiqx-mxtrf-vb5e6-eqe"
-LEFT_TO_THE_ROLLOUT = {
-    NNS_SUBNET: "I don't upgrade the NNS subnet outside the rollout; DRE does that.",
-    "uzr34-akd3s-xrdag-3ql62-ocgoh-ld2ao-tamcv-54e7j-krwgb-2gm4z-oqe":
-        "I don't upgrade the signing subnet uzr34 outside the rollout: it and its backup pzp6e must be a day apart, "
-        "which only the rollout checks.",
-    "pzp6e-ekpqk-3c5x7-2h6so-njoeq-mt45d-h3h6c-q3mxf-vpeq5-fk5o7-yae":
-        "I don't upgrade pzp6e, the signing subnet's backup, outside the rollout: it and uzr34 must be a day apart, "
-        "which only the rollout checks.",
-}
+# Changing the rollout in progress when an operator asks (reschedule.py): off unless
+# RELEASE_BOT_RESCHEDULE=1, and only with the Airflow credentials file. The bot replaces the
+# week's run with one whose plan has the change, and stops the old one once the new plan checks out.
+RESCHEDULE = os.environ.get("RELEASE_BOT_RESCHEDULE", "0") == "1"
+# Not while the next batch starts this soon: replacing the run takes a few minutes.
+RESCHEDULE_CLEAR = dt.timedelta(minutes=15)
+# A new run whose plan hasn't checked out after this long is cancelled; the old run goes on.
+RESCHEDULE_TIMEOUT = dt.timedelta(minutes=20)
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -809,6 +799,8 @@ class Bot:
                 pass  # the next turn's own look counts it
         if WATCH and self.watch_candidates():
             return True  # someone wrote in the channel: the turn decides whether it needs the bot
+        if RESCHEDULE and (self.state.get("reschedule") or {}).get("phase") == "checking":
+            return True  # a rollout change to check on: early turns until it's done
         if not THREAD:
             return False
         w = self.state.get("weekly") or {}
@@ -1812,169 +1804,201 @@ class Bot:
                 earlier = [t for _, t in self.earlier_in_thread(m)][-think.MAX_THREAD_MESSAGES:]
                 text = next((t for t in reversed(earlier) if weekly.pr_numbers(t)), text)
             return weekly.answer_text(text, rc, self.github)
-        if action == "upgrade_subnets":
-            return self.upgrade_subnets(choice, str(m.get("id", "")), w)
+        if action == "reschedule":
+            return self.reschedule(choice, m, w)
         return choice.get("reply") or ("I'm not sure what you'd like me to do. I can report status, add or "
-                                       "hold base, check PRs, upgrade a subnet outside the rollout's batches, "
+                                       "hold base, check PRs, move or add subnets in the rollout, "
                                        "or keep a standing instruction.")
 
-    def upgrade_subnets(self, choice: dict[str, Any], mid: str, w: dict[str, Any]) -> str:
-        """Upgrade subnets outside the rollout's batches: a run of the one-subnet DAG each. Returns the answer.
+    def reschedule(self, choice: dict[str, Any], m: dict[str, Any], w: dict[str, Any]) -> str:
+        """Put subnets in another batch of the rollout in progress, or add new ones to it (reschedule.py).
+        Starts the replacement run and returns the answer; reschedule_turn finishes the swap.
 
-        Only to the GuestOS version of the rollout in progress (never one from the message), only
-        subnets on IC mainnet that the rollout hasn't started on, never the NNS subnet, at most
-        MAX_UPGRADES_PER_DAY a day, and only while the rollout isn't paused and DRE's standing
-        instructions allow it. Each run submits its subnet's proposal, which DRE votes on as for a
-        batch; the rollout's own batch then finds that proposal and doesn't submit another. Run ids
-        come from the message, so answering the same message again starts nothing twice.
+        Never the NNS subnet, uzr34 or pzp6e; never a subnet already upgraded or on its way; only into a
+        batch still to come; not while a batch is being upgraded or the next one starts within
+        RESCHEDULE_CLEAR; one change at a time; and only if DRE's standing instructions allow it.
         """
-        deploy_page = f"{airflow.BASE}/dags/{airflow.DEPLOY_DAG}/grid"
-        by_hand = f"DRE can start it by hand in Airflow ({deploy_page})."
-        if not UPGRADES:
-            return f"Upgrading subnets outside the rollout's batches is switched off for me (RELEASE_BOT_UPGRADES). {by_hand}"
+        by_hand = f"DRE can change it in Airflow ({airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid)."
+        if not RESCHEDULE:
+            return f"Changing the rollout is switched off for me (RELEASE_BOT_RESCHEDULE). {by_hand}"
         creds = airflow.read_credentials()
         if creds is None:
-            return f"I have no Airflow access yet, so I can't upgrade subnets. {by_hand}"
+            return f"I have no Airflow access yet, so I can't change the rollout. {by_hand}"
+        pending = self.state.get("reschedule") or {}
+        if pending.get("phase") == "checking":
+            return f"I'm already changing the rollout ({pending.get('what')}); please ask again once I've said it's done."
         now = self.now()
         try:
             data = rollouts.fetch(self.opener)
         except rollouts.Unavailable as exc:
-            return f"I couldn't read the rollout dashboard ({exc}), so I haven't started anything. Please ask again shortly."
+            return f"I couldn't read the rollout dashboard ({exc}), so I haven't changed anything. Please ask again shortly."
         if len(rollouts.in_progress(data, now)) > 1:
-            # A newer rollout waits for the older one to finish (wait_for_other_rollouts); the one-subnet
-            # DAG has no such gate, so which version a subnet should get isn't settled yet.
-            return (f"Two rollouts are in progress, the newer one waiting for the older, so I won't pick a version "
-                    f"for subnets now. {by_hand}")
+            return f"Two rollouts are in progress, so I won't change either. {by_hand}"
         r = rollouts.active(data, now)
         rev = str(((r or {}).get("conf") or {}).get("git_revision", ""))
         if r is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
-            return (f"There's no rollout in progress (simulated ones don't count), so there's no GuestOS version "
-                    f"to upgrade to. {by_hand}")
+            return "There's no rollout in progress (simulated ones don't count), so there's nothing to change."
         if not rollouts.batches(r) or r.get("state") == "preparing":
-            # Without its plan, every subnet would look "not in the plan" and skip the batch checks.
-            return "The rollout is still being prepared and its plan isn't out yet, so I can't place subnets in it. Please ask again shortly."
-        # Upgrades start now, always: a run waiting for a later time wouldn't notice the rollout being
-        # paused meanwhile (the one-subnet DAG doesn't look), so the AI isn't offered a start time.
-        start = now
+            return "The rollout is still being prepared and its plan isn't out yet. Please ask again shortly."
+        try:
+            left = reschedule.remaining(r)
+        except reschedule.Refused as exc:
+            return str(exc)
+        target = int(choice["batch"])
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
-        todo: list[tuple[str, str, str]] = []  # (subnet id, its GuestOS revision, where it stands in the plan)
+        moves: list[tuple[str, str, int]] = []
+        changes: list[tuple[str, int | None, int]] = []
         said: list[str] = []
         for name in choice["subnets"]:
+            if name[:5] in reschedule.PROTECTED:
+                said.append(reschedule.PROTECTED[name[:5]])
+                continue
             found = rollouts.in_plan(r, name)
             if len(found) > 1:
                 said.append(f"{name} matches more than one subnet; please give more of its id.")
                 continue
             if found:
-                n, s = found[0]
-                sid = str(s.get("subnet_id", ""))
-                if s.get("state") == "complete":
+                n, sub = found[0]
+                sid = str(sub.get("subnet_id", ""))
+                if sub.get("state") == reschedule.DONE:
                     said.append(f"{sid[:5]} is already upgraded (batch {n}).")
                     continue
-                if s.get("state") not in rollouts.NOT_STARTED:
-                    said.append(f"{sid[:5]} is already being upgraded in batch {n}.")
+                if n == target:
+                    said.append(f"{sid[:5]} is already in batch {n}.")
                     continue
-                due = rollouts.when(dict(rollouts.batches(r)).get(n, {}).get("planned_start_time"))
-                if due is not None and due - start <= BATCH_SOON:
-                    said.append(f"{sid[:5]}'s batch {n} starts at {rollouts.short(due)} anyway, so I left it to the rollout.")
+                if n not in left:
+                    said.append(f"{sid[:5]} is being upgraded right now (batch {n}).")
                     continue
-                where = f"moved up from batch {n}, planned for {rollouts.planned(r, n)}"
-                # The plan may give a subnet its own revision: the batch's proposal must find the same one.
-                own = str(s.get("git_revision") or "")
-                sub_rev = own if re.fullmatch(r"[0-9a-f]{40}", own) else rev
-            else:
-                try:
-                    ids = look.mainnet_subnets(name)
-                except (lookups.LookupFailed, ValueError) as exc:
-                    said.append(f"I couldn't look {name} up ({exc}).")
-                    continue
-                if len(ids) != 1:
-                    said.append(f"{name} matches more than one subnet; please give more of its id." if ids
-                                else f"I can't find a subnet {name} on IC mainnet.")
-                    continue
-                sid, sub_rev, where = ids[0], rev, "not in the rollout plan"
-            if sid in LEFT_TO_THE_ROLLOUT:
-                said.append(LEFT_TO_THE_ROLLOUT[sid])
+                moves.append((sid, str(sub.get("git_revision") or rev), target))
+                changes.append((sid, n, target))
                 continue
-            todo.append((sid, sub_rev, where))
-        if not todo:
-            return " ".join(said)
-        day = now.date().isoformat()
-        # The runs started each day, by run id: a run Airflow already has (a crash before the state
-        # was saved, then the same message again) is counted once.
-        started = {d: list(ids) for d, ids in (self.state.get("upgrades") or {}).items() if isinstance(ids, list)}
-        names = ", ".join(f"{sid[:5]} to GuestOS {sub_rev[:8]}" for sid, sub_rev, _ in todo)
-        allowed, why = self.rules_allow(f"upgrade subnets {names} now, outside the rollout's batches, as an "
-                                        "operator asked in #eng-release", w, {})
+            try:
+                ids = look.mainnet_subnets(name)
+            except (lookups.LookupFailed, ValueError) as exc:
+                said.append(f"I couldn't look {name} up ({exc}).")
+                continue
+            if len(ids) != 1:
+                said.append(f"{name} matches more than one subnet; please give more of its id." if ids
+                            else f"I can't find a subnet {name} on IC mainnet.")
+                continue
+            if ids[0][:5] in reschedule.PROTECTED:
+                said.append(reschedule.PROTECTED[ids[0][:5]])
+                continue
+            moves.append((ids[0], rev, target))
+            changes.append((ids[0], None, target))
+        if not moves:
+            return " ".join(said) or "There's nothing to change."
+        try:
+            new_batches = reschedule.apply(left, moves)
+            plan = reschedule.plan(new_batches, now)
+        except reschedule.Refused as exc:
+            return " ".join([*said, str(exc)])
+        soonest = min(when for when, _ in left.values())
+        if soonest - now < RESCHEDULE_CLEAR:
+            return (f"The next batch starts at {rollouts.short(soonest)}, too soon to swap the rollout's run safely; "
+                    "please ask again once it has started.")
+        what = reschedule.describe(changes)
+        allowed, why = self.rules_allow(f"change the rollout {r['name']} in progress: {what}, by replacing its "
+                                        "Airflow run, as an operator asked in #eng-release", w, {})
         if not allowed:
             return f"DRE's standing instructions don't allow that now: {why}"
+        new_run = f"{r['name']}_rescheduled_at_{now:%Y-%m-%d_%H-%M}"
         try:
             af = airflow.Airflow(*creds, open_=self.airflow_open)
             if af.dag(airflow.SUBNETS_DAG).get("is_paused"):
-                return ("The rollout is paused in Airflow, so I won't start more upgrades until DRE resumes it "
-                        f"({airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid).")
-            if af.dag(airflow.DEPLOY_DAG).get("is_paused"):
-                return f"The one-subnet upgrade DAG is paused in Airflow, so a run wouldn't start. {by_hand}"
+                return f"The rollout is paused in Airflow, so I won't change it until DRE resumes it. {by_hand}"
+            old = af.dag_run(str(r["name"]))
+            if old.get("state") != "running":
+                return f"The rollout's Airflow run is {old.get('state')}, not running, so I won't change it. {by_hand}"
+            conf = dict(old.get("conf") or {})
+            conf["plan"] = reschedule.plan_text(plan)
+            # Recorded before the run starts: a crash after it never leaves a second one unwatched.
+            self.state["reschedule"] = {"phase": "checking", "old": str(r["name"]), "new": new_run, "what": what,
+                                        "expected": reschedule.expected(new_batches), "at": now.isoformat(),
+                                        "root": str(m.get("replyTo") or m.get("id") or "")}
+            self.save_state()
+            af.trigger(new_run, conf, airflow.SUBNETS_DAG)
         except airflow.AirflowError as exc:
-            self.log(f"Upgrade not started: {exc}")
-            return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
-        try:
-            # An upgrade already queued or running for a subnet (another message asked first) is reused:
-            # two runs could both find no proposal and both submit one.
-            queued = {(str((x.get("conf") or {}).get("subnet_id")), str((x.get("conf") or {}).get("git_revision"))):
-                      str(x.get("dag_run_id", "")) for x in af.unfinished_runs()
-                      if (x.get("conf") or {}).get("simulate") is False}  # a simulation upgrades nothing
-            # A subnet with an unfinished run to another version: a second run could later propose going back.
-            busy = {sid_: (rev_, run_) for (sid_, rev_), run_ in queued.items()}
-            for sid, sub_rev, _ in list(todo):
-                if sid in busy and busy[sid][0] != sub_rev:
-                    said.append(f"{sid[:5]} already has an upgrade to GuestOS {busy[sid][0][:8]} on its way, not "
-                                f"{sub_rev[:8]}; DRE please settle that run first: "
-                                f"{airflow.run_page(airflow.DEPLOY_DAG, busy[sid][1])}")
-                    todo.remove((sid, sub_rev, _))
-            # Today's runs of mine, from Airflow too (finished ones included): a lost state can't lift the cap.
-            midnight = dt.datetime.combine(now.date(), dt.time(), tzinfo=dt.timezone.utc)
-            for run_id in af.runs_since(midnight):
-                if run_id.startswith("release-bot__") and run_id not in started.get(day, []):
-                    started.setdefault(day, []).append(run_id)
-        except airflow.AirflowError as exc:
-            self.log(f"Upgrade not started: {exc}")
-            return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
-        if not todo:
-            return " ".join(said)
-        new = [sid for sid, sub_rev, _ in todo if (sid, sub_rev) not in queued]  # only these start a run
-        if len(started.get(day, [])) + len(new) > MAX_UPGRADES_PER_DAY:
-            return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
-                    f"{by_hand}")
-        when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
-        ok: list[str] = []
-        for sid, sub_rev, where in todo:
-            if (sid, sub_rev) in queued:
-                if queued[(sid, sub_rev)].startswith("release-bot__") and queued[(sid, sub_rev)] not in started.get(day, []):
-                    started.setdefault(day, []).append(queued[(sid, sub_rev)])  # one of mine: counted once
-                said.append(f"{sid[:5]} already has an upgrade to GuestOS {sub_rev[:8]} on its way: "
-                            f"{airflow.run_page(airflow.DEPLOY_DAG, queued[(sid, sub_rev)])}")
-                continue
-            # Named after the subnet and the message only: the same message maps to the same run,
-            # whichever rollout is in progress when it's answered again.
-            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid}__{mid}")[:250]
-            conf = {"subnet_id": sid, "git_revision": sub_rev, "start_time": when, "simulate": False}
-            try:
-                af.trigger(run_id, conf)  # False: it exists already, from this same message
-            except airflow.AirflowError as exc:
-                self.log(f"Upgrade of {sid[:5]} not started: {exc}")
-                said.append(f"Starting {sid[:5]} failed ({exc}). {by_hand}")
-                continue
-            if run_id not in started.get(day, []):
-                started.setdefault(day, []).append(run_id)
-            other = f", GuestOS {sub_rev[:8]} as its plan says" if sub_rev != rev else ""
-            ok.append(f"{sid[:5]} ({where}{other}): {airflow.run_page(airflow.DEPLOY_DAG, run_id)}")
-        self.state["upgrades"] = {d: n for d, n in started.items() if d >= (now.date() - dt.timedelta(days=7)).isoformat()}
-        if ok:
-            from_ = "now" if start <= now else f"from {rollouts.short(start)}"
-            said.insert(0, (f"Started the upgrade to GuestOS {rev[:8]} {from_} for " + "; ".join(ok) + ". Each gets "
-                            "its own NNS proposal, which DRE votes on as usual, and the rollout won't propose "
-                            "these subnets again."))
+            self.log(f"Rollout not changed: {exc}")
+            if (self.state.get("reschedule") or {}).get("new") == new_run:
+                # The run may exist even though the call failed (a timeout): then it's checked as usual,
+                # and swapped in or cancelled; a run left unwatched would go on once the old one ends.
+                try:
+                    exists = bool(af.dag_run(new_run).get("state"))
+                except airflow.AirflowError:
+                    exists = True  # can't tell: keep checking; cancelling a run that isn't there is harmless
+                if exists:
+                    return (f"Starting the new rollout run gave an error ({exc}), but it may have started: I'm "
+                            f"checking it ({airflow.run_page(airflow.SUBNETS_DAG, new_run)}) and will say here how it ends.")
+                self.state["reschedule"] = {**self.state["reschedule"], "phase": "failed"}
+            return f"I couldn't change the rollout in Airflow ({exc}); it goes on as it was. {by_hand}"
+        first = min(new_batches)
+        said.insert(0, (f"Changing this week's rollout: {what}. I started {new_run} with the plan from batch {first} "
+                        f"on ({rollouts.short(new_batches[first][0])}); once Airflow shows it planned right, I stop "
+                        f"{r['name']} and the new run carries on. DRE still votes on every proposal. I'll confirm here: "
+                        f"{airflow.run_page(airflow.SUBNETS_DAG, new_run)}"))
         return " ".join(said)
+
+    def reschedule_turn(self) -> str:
+        """Finish a rollout change: once the new run's schedule checks out, stop the old run; if it doesn't
+        (or takes too long), cancel the new run and leave the old one going. Says the outcome in the thread."""
+        rs = dict(self.state.get("reschedule") or {})
+        if rs.get("phase") != "checking":
+            return ""
+        creds = airflow.read_credentials()
+        if creds is None:
+            return "waiting for Airflow access"
+        af = airflow.Airflow(*creds, open_=self.airflow_open)
+        old, new = rs["old"], rs["new"]
+        late = self.now() - dt.datetime.fromisoformat(rs["at"]) > RESCHEDULE_TIMEOUT
+
+        def end(phase: str, text: str) -> str:
+            self.state["reschedule"] = {**rs, "phase": phase}
+            self.save_state()  # recorded before it's said: never said twice
+            self.post(text, reply_to=rs.get("root", ""))
+            return phase
+
+        def cancel(why: str) -> str:
+            try:
+                af.set_run_state(new, "failed")
+                stopped = f"I stopped {new}"
+            except airflow.AirflowError as exc:
+                stopped = f"I couldn't stop {new} ({exc}); DRE please mark it failed in Airflow"
+            return end("failed", f"I didn't change the rollout: {why}. {stopped}, and {old} goes on as it was.")
+
+        state = af.task_state(new, "schedule")
+        if state in ("failed", "upstream_failed", "skipped"):
+            return cancel(f"the new run's plan was refused by Airflow (schedule {state})")
+        if state != "success":
+            return cancel("the new run's plan didn't come out in time") if late else "waiting for the new run's plan"
+        data = rollouts.fetch(self.opener)
+        new_view = next((x for x in data if x.get("name") == new), None)
+        old_view = next((x for x in data if x.get("name") == old), None)
+        if new_view is None or not rollouts.batches(new_view):
+            return cancel("the rollout dashboard didn't show the new run in time") if late else "waiting for the dashboard"
+        problem = reschedule.mismatch(new_view, rs["expected"])
+        if problem is None and old_view is not None:
+            try:
+                reschedule.remaining(old_view)
+            except reschedule.Refused:
+                problem = "a batch of the old run started meanwhile"
+        if problem:
+            return cancel(f"the new run isn't planned as asked ({problem})")
+        # The old run turning "failed" is this change, not trouble: the rollout watch says nothing about it.
+        seen = dict(self.state.get("rollouts") or {})
+        rec = dict(seen.get(old) or {})
+        rec["said"] = [*(rec.get("said") or []), "state:failed", "state:problem"]
+        seen[old] = rec
+        self.state["rollouts"] = seen
+        try:
+            stopped = af.set_run_state(old, "failed")
+        except airflow.AirflowError as exc:
+            stopped = False
+            self.log(f"Old run not stopped: {exc}")
+        if not stopped:
+            return cancel(f"I couldn't stop {old}")
+        return end("done", (f"Done: {rs['what']}. {new} now runs the rollout and goes on from its next batch; "
+                            f"{old} is stopped. {airflow.run_page(airflow.SUBNETS_DAG, new)}"))
 
     def turn(self) -> str:
         """One turn: read the bot's mentions and answer those in RELEASE_CHANNEL.
@@ -2060,6 +2084,14 @@ class Bot:
             except CallError as exc:  # a canister call failed: the cursor stays, next turn tries again
                 self.log(f"Watching the channel failed: {str(exc)[:300]}")
                 watch_note = f"skipped this turn ({journal_reason(exc)})"
+        # A rollout change under way: check the new run, and swap or cancel (reschedule_turn).
+        reschedule_note = ""
+        if RESCHEDULE and REPLY and (self.state.get("reschedule") or {}).get("phase") == "checking":
+            try:
+                reschedule_note = self.reschedule_turn()
+            except (airflow.AirflowError, rollouts.Unavailable, CallError) as exc:
+                self.log(f"Rollout change not checked: {str(exc)[:300]}")
+                reschedule_note = f"not checked this turn ({journal_reason(exc)})"
         ids = ", ".join(handled[:10])
         if REPLY:
             note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
@@ -2078,6 +2110,8 @@ class Bot:
             note += f" Rollouts: {rollout_note}."
         if watch_note:
             note += f" Channel: {watch_note}."
+        if reschedule_note:
+            note += f" Rollout change: {reschedule_note}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:

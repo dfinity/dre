@@ -1,13 +1,11 @@
-"""Pausing the IC OS rollout in Airflow, and starting a one-subnet upgrade: the bot's two writes there.
+"""The bot's writes to Airflow: pausing the IC OS rollout, and replacing its run (reschedule.py).
 
 Airflow's REST API in dm1-dre1 takes only login sessions (the FAB auth manager, no basic
 auth), so the bot logs in the way the rollout dashboard does: the login page's CSRF token,
-then the login form, then API calls with the session cookie. It reads a DAG, pauses it, and
-starts a run of the one-subnet DAG, nothing else. Pausing `rollout_ic_os_to_mainnet_subnets` lets
-a running task finish and starts nothing new; a DRE member resumes it in Airflow. A run of
-`deploy_ic_os_to_mainnet_subnet` upgrades one subnet the way a rollout batch does: it waits for the
-version to be elected and for its start time, submits the subnet's proposal unless one exists
-already, waits for DRE's vote and for the subnet's alerts to clear.
+then the login form, then API calls with the session cookie. Pausing `rollout_ic_os_to_mainnet_subnets`
+lets a running task finish and starts nothing new; a DRE member resumes it in Airflow. Replacing the
+week's run starts a new run of it with an edited plan, reads that run's `schedule` task, and marks the
+old run failed once the new plan checks out.
 
 The credentials come from a file (the release-bot-airflow secret, a copy of the rollout
 dashboard's login): a URL with them in it ("https://user:password@host/", as the dashboard
@@ -31,7 +29,6 @@ from typing import Any, Callable
 BASE = os.environ.get("RELEASE_BOT_AIRFLOW_URL", "https://airflow.dm1-dre1.dfinity.network").rstrip("/")
 CREDENTIALS_FILE = os.environ.get("RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE", "/var/run/release-bot-airflow/credentials")
 SUBNETS_DAG = "rollout_ic_os_to_mainnet_subnets"
-DEPLOY_DAG = "deploy_ic_os_to_mainnet_subnet"
 CSRF_RE = re.compile(r'name="csrf_token"[^>]*value="([^"]+)"|value="([^"]+)"[^>]*name="csrf_token"')
 
 
@@ -154,35 +151,21 @@ class Airflow:
         out = self.api("PATCH", f"/dags/{dag_id}?update_mask=is_paused", {"is_paused": True})
         return out.get("is_paused") is True
 
-    def unfinished_runs(self, dag_id: str = DEPLOY_DAG, page: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
-        """The runs of `dag_id` queued or running, each with its run id and conf: every page of them.
-        More than `max_pages` pages is an error, not a partial answer."""
-        out: list[dict[str, Any]] = []
-        for n in range(max_pages):
-            got = self.api("GET", f"/dags/{dag_id}/dagRuns?state=queued&state=running&limit={page}&offset={n * page}")
-            runs = got.get("dag_runs")
-            rows = [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
-            out.extend(rows)
-            total = got.get("total_entries")
-            if len(rows) < page or (isinstance(total, int) and len(out) >= total):
-                return out
-        raise AirflowError(f"Airflow GET /api/v1/dags/{dag_id}/dagRuns: more than {max_pages * page} unfinished runs")
+    def dag_run(self, run_id: str, dag_id: str = SUBNETS_DAG) -> dict[str, Any]:
+        """One run of `dag_id`: its state and conf."""
+        return self.api("GET", f"/dags/{dag_id}/dagRuns/{urllib.parse.quote(run_id, safe='')}")
 
-    def runs_since(self, since: Any, dag_id: str = DEPLOY_DAG, page: int = 100, max_pages: int = 20) -> list[str]:
-        """The ids of every run of `dag_id` (in any state) whose logical date is `since` (a datetime) or later."""
-        when = urllib.parse.quote(since.isoformat(), safe="")
-        out: list[str] = []
-        for n in range(max_pages):
-            got = self.api("GET", f"/dags/{dag_id}/dagRuns?execution_date_gte={when}&limit={page}&offset={n * page}")
-            runs = got.get("dag_runs")
-            rows = [str(r.get("dag_run_id", "")) for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
-            out.extend(rows)
-            total = got.get("total_entries")
-            if len(rows) < page or (isinstance(total, int) and len(out) >= total):
-                return out
-        raise AirflowError(f"Airflow GET /api/v1/dags/{dag_id}/dagRuns: more than {max_pages * page} runs since {since}")
+    def task_state(self, run_id: str, task_id: str, dag_id: str = SUBNETS_DAG) -> str:
+        """The state of one task of a run ("success", "failed", "running", ...; "" when it has none yet)."""
+        out = self.api("GET", f"/dags/{dag_id}/dagRuns/{urllib.parse.quote(run_id, safe='')}/taskInstances/{task_id}")
+        return str(out.get("state") or "")
 
-    def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = DEPLOY_DAG) -> bool:
+    def set_run_state(self, run_id: str, state: str, dag_id: str = SUBNETS_DAG) -> bool:
+        """Set a run's state ("failed" stops it: no task of it starts again). True when Airflow confirms it."""
+        out = self.api("PATCH", f"/dags/{dag_id}/dagRuns/{urllib.parse.quote(run_id, safe='')}", {"state": state})
+        return out.get("state") == state
+
+    def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = SUBNETS_DAG) -> bool:
         """Start a run of `dag_id` named `run_id` with `conf` as its params. True when it started now,
         False when a run of that name exists already (started before: the same request again)."""
         out = self.api("POST", f"/dags/{dag_id}/dagRuns", {"dag_run_id": run_id, "conf": conf}, conflict_ok=True)
