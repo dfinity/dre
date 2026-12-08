@@ -116,8 +116,8 @@ def plan_text(p: dict[str, Any]) -> str:
 
 
 def expected(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]]) -> dict[str, Any]:
-    """What the new run's schedule must show, kept in the bot's state: batch -> [start, sorted subnet ids]."""
-    return {str(n): [when.isoformat(), sorted(sid for sid, _ in subnets)] for n, (when, subnets) in batches.items()}
+    """What the new run's schedule must show, kept in the bot's state: batch -> [start, sorted [subnet id, revision]]."""
+    return {str(n): [when.isoformat(), sorted([sid, rev] for sid, rev in subnets)] for n, (when, subnets) in batches.items()}
 
 
 def mismatch(rollout: dict[str, Any], want: dict[str, Any]) -> str | None:
@@ -131,8 +131,12 @@ def mismatch(rollout: dict[str, Any], want: dict[str, Any]) -> str | None:
         when = rollouts.when(batch.get("planned_start_time"))
         if when is None or when != dt.datetime.fromisoformat(start):
             return f"batch {n} is planned for {rollouts.short(when)}, not {rollouts.short(dt.datetime.fromisoformat(start))}"
-        if sorted(str(s.get("subnet_id")) for s in batch.get("subnets") or []) != ids:
+        default = str((rollout.get("conf") or {}).get("git_revision", ""))
+        got_ids = sorted([str(s.get("subnet_id")), str(s.get("git_revision") or default)] for s in batch.get("subnets") or [])
+        if [i for i, _ in got_ids] != [i for i, _ in ids]:
             return f"batch {n} doesn't hold the subnets it should"
+        if got_ids != ids:
+            return f"batch {n} has a subnet on another GuestOS revision than asked"
     return None
 
 

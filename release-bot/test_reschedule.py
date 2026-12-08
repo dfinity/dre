@@ -125,7 +125,7 @@ class PlanTest(unittest.TestCase):
         want = reschedule.expected(out)
         good = this_week(NEW)
         good["batches"] = {"7": batch("2026-12-09T07:00:00Z", sub(PAE4O), sub(CSYJ4), sub(QJ5WI)),
-                           "8": batch("2026-12-09T09:00:00Z", sub(EQ6EN), sub(SHEFU)),
+                           "8": batch("2026-12-09T09:00:00Z", sub(EQ6EN), sub(SHEFU, rev="a" * 40)),
                            "14": batch("2026-12-10T13:00:00Z", sub(PZP6E)),
                            "30": batch("2026-12-14T07:00:00Z", sub(NNS))}
         self.assertIsNone(reschedule.mismatch(good, want))
@@ -133,6 +133,9 @@ class PlanTest(unittest.TestCase):
         shifted["batches"]["7"]["planned_start_time"] = "2026-12-16T07:00:00Z"  # a week off
         self.assertEqual(reschedule.mismatch(shifted, want),
                          "batch 7 is planned for Wed 16 Dec 07:00 UTC, not Wed 09 Dec 07:00 UTC")
+        other_rev = json.loads(json.dumps(good))
+        other_rev["batches"]["8"]["subnets"][1]["git_revision"] = REV  # SHEFU should stay on its own revision
+        self.assertEqual(reschedule.mismatch(other_rev, want), "batch 8 has a subnet on another GuestOS revision than asked")
         missing = json.loads(json.dumps(good))
         del missing["batches"]["30"]
         self.assertEqual(reschedule.mismatch(missing, want), "its batches are 7, 8, 14, not 7, 8, 14, 30")
