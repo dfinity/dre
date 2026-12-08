@@ -134,6 +134,15 @@ ROLLOUT_CHECK_S = 60  # between looks at the dashboard while waiting for news
 # Pausing the rollout (airflow.py, rollouts.pause_reason): off unless RELEASE_BOT_PAUSE=1, and only
 # with the Airflow credentials file. Without either, the bot says the alert and that it can't pause.
 PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
+# Watching the channel (think.watch_system_prompt): off unless RELEASE_BOT_WATCH=1. Every person's
+# message in RELEASE_CHANNEL that doesn't mention the bot, thread replies included, goes to the AI,
+# which may only stay quiet, reply in its thread, or react with an emoji: never act.
+WATCH = os.environ.get("RELEASE_BOT_WATCH", "0") == "1"
+WATCH_PER_TURN = 3  # messages decided about in one turn; the rest wait for the next
+WATCH_PER_HOUR = 20  # messages decided about in an hour (AI budget); beyond it they pass unread
+WATCH_PAGE = 50  # the newest top-level messages looked at, and their threads with new replies
+WATCH_SEEN = 200  # ids kept of the messages already handled
+
 # Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
 # upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
 UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
@@ -183,6 +192,9 @@ ALLOWED_METHODS = {
     (OPEN_MESSAGING, "listMessages"),
     # Only ever called by Bot.post: a message in RELEASE_CHANNEL, pinging no one.
     (OPEN_MESSAGING, "postMessage"),
+    # Only for a message in RELEASE_CHANNEL the bot watched, with an emoji from think.WATCH_EMOJI,
+    # and never one it already reacted with (react toggles).
+    (OPEN_MESSAGING, "react"),
     # One metered AI call per standing-instruction check, and per DRE instruction
     # when agentThinkChat isn't available (think.py).
     (OPEN_AGENTS, "agentThink"),
@@ -791,6 +803,8 @@ class Bot:
                     self.save_state()
             except (rollouts.Unavailable, lookups.LookupFailed):
                 pass  # the next turn's own look counts it
+        if WATCH and self.watch_candidates():
+            return True  # someone wrote in the channel: the turn decides whether it needs the bot
         if not THREAD:
             return False
         w = self.state.get("weekly") or {}
@@ -957,19 +971,130 @@ class Bot:
         """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
         look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
                                opener=self.opener, now=self.now)
-        system = think.system_prompt(facts, rules)
+        return self.lookup_loop(look, think.system_prompt(facts, rules), text, think.ANSWER_TOOL,
+                                think.parse_choice, think.parse_text_answer)
+
+    # ---- watching the channel (RELEASE_BOT_WATCH) --------------------------------------------
+    def watch_candidates(self) -> list[dict[str, Any]]:
+        """People's messages in RELEASE_CHANNEL since the watch cursor, oldest first: new top-level ones
+        and new replies in their threads. Mentions of the bot are left to the mentions; the weekly
+        thread to its own step. On the first look the cursor starts now: history isn't read."""
+        st = dict(self.state.get("watch") or {})
+        rows = [r for r in self.call(OPEN_MESSAGING, "listMessages",
+                                     f"({candid_text(RELEASE_CHANNEL)}, \"\", {WATCH_PAGE} : nat)", query=True)
+                if isinstance(r, dict)]
+        if "since" not in st:
+            latest = max([to_int(r.get("createdAt", 0)) for r in rows] + [self.now_ns()])
+            self.state["watch"] = {"since": latest, "seen": []}
+            self.save_state()
+            return []
+        since, seen = to_int(st["since"]), set(st.get("seen") or [])
+        weekly_roots: set[str] = set()
+        if THREAD:
+            weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
+                                        (self.state.get("weekly") or {}).get("root")] if r}
+        found: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            found[str(r.get("id"))] = r
+            if to_int(r.get("replyCount", 0)) > 0 and to_int(r.get("lastReplyAt", 0)) > since \
+                    and str(r.get("id")) not in weekly_roots:
+                for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(str(r['id']))})", query=True):
+                    if isinstance(t, dict) and t.get("replyTo"):
+                        found[str(t.get("id"))] = t
+        out = [m for m in found.values()
+               if to_int(m.get("createdAt", 0)) > since and str(m.get("id")) not in seen
+               and m.get("channelId", RELEASE_CHANNEL) == RELEASE_CHANNEL and not m.get("deleted")
+               and is_person(str(m.get("author", ""))) and not mentions_me(m)
+               and not ({str(m.get("id")), str(m.get("replyTo") or "")} & weekly_roots)]
+        return sorted(out, key=lambda m: to_int(m.get("createdAt", 0)))
+
+    def watch_done(self, m: dict[str, Any]) -> None:
+        """Mark a watched message handled, before anything is said about it: never twice."""
+        st = dict(self.state.get("watch") or {})
+        st["since"] = max(to_int(st.get("since", 0)), to_int(m.get("createdAt", 0)))
+        st["seen"] = [*(st.get("seen") or []), str(m.get("id"))][-WATCH_SEEN:]
+        self.state["watch"] = st
+        self.save_state()
+
+    def watch_decide(self, m: dict[str, Any], w: dict[str, Any]) -> dict[str, Any]:
+        """What the AI makes of a watched message: think.parse_watch's checked decision. Needs
+        agentThinkChat (lookups); without it the bot stays quiet."""
+        if not LOOKUPS or (self.chat_off_until is not None and self.now() < self.chat_off_until):
+            return {"action": "ignore"}
+        text = think.with_thread(str(m.get("text", "")), self.earlier_in_thread(m))
+        look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
+                               opener=self.opener, now=self.now)
+        self.chat_calls = 0
+        try:
+            return self.lookup_loop(look, think.watch_system_prompt(self.facts(w)), text, think.WATCH_TOOL,
+                                    think.parse_watch, lambda t: think.parse_watch(think.json_object(t)))
+        except LimitReached:
+            return {"action": "ignore"}
+        except ChatRefused as exc:
+            # No AI now (budget spent, no route): watched messages pass unread rather than pile up;
+            # the channel hears why once a day (ai_unavailable), as for mentions.
+            self.log(f"Watched message not decided: {str(exc)[:300]}")
+            self.ai_unavailable(exc)
+            self.chat_off_until = self.now() + dt.timedelta(seconds=CHAT_RETRY_S)
+            return {"action": "ignore"}
+
+    def watch_turn(self) -> str:
+        """Read the channel's new messages and reply or react where the AI says it helps. Returns the note."""
+        todo = self.watch_candidates()
+        if not todo:
+            return ""
+        w = self.state.setdefault("weekly", {})
+        hour = self.now().strftime("%Y-%m-%dT%H")
+        counts = {"replied": 0, "reacted": 0, "quiet": 0, "over the hourly cap": 0}
+        decided = 0
+        for m in todo:
+            if decided >= WATCH_PER_TURN or self.replies_left <= 0:
+                break  # the rest wait for the next turn
+            st = dict(self.state.get("watch") or {})
+            used = to_int(st.get("hourN", 0)) if st.get("hour") == hour else 0
+            if used >= WATCH_PER_HOUR:
+                self.watch_done(m)  # passes unread: the AI budget isn't for chatter
+                counts["over the hourly cap"] += 1
+                continue
+            st.update(hour=hour, hourN=used + 1)
+            self.state["watch"] = st
+            decided += 1
+            try:
+                d = self.watch_decide(m, w)
+            except CallError as exc:
+                self.log(f"Watched message not decided: {str(exc)[:300]}")
+                self.ai_unavailable(exc)
+                break  # the AI is failing: this one and the rest are tried again next turn
+            self.watch_done(m)
+            if d["action"] == "reply":
+                self.replies_left -= 1  # counted before posting: attempts, not successes
+                self.post(d["reply"], reply_to=str(m.get("replyTo") or m.get("id")))
+                counts["replied"] += 1
+            elif d["action"] == "react" and not any(r.get("emoji") == d["emoji"] and r.get("mine")
+                                                    for r in m.get("reactions") or [] if isinstance(r, dict)):
+                self.call(OPEN_MESSAGING, "react", f"({candid_text(str(m['id']))}, {candid_text(d['emoji'])})")
+                counts["reacted"] += 1
+            else:
+                counts["quiet"] += 1
+        return ", ".join(f"{n} {what}" for what, n in counts.items() if n) or "nothing decided yet"
+
+    def lookup_loop(self, look: lookups.Lookups, system: str, text: str, answer_tool: dict[str, Any],
+                    parse: Callable[[Any], dict[str, Any]], parse_text: Callable[[str], dict[str, Any]]
+                    ) -> dict[str, Any]:
+        """Lookups, then the `answer_tool`: at most think.MAX_STEPS AI calls, the last one must answer.
+        `parse` checks the tool's input; `parse_text` reads an answer given as text instead."""
         messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
         for step in range(think.MAX_STEPS):
             final = step == think.MAX_STEPS - 1
             self.chat_calls += 1  # counted before the call: a failed one may still be metered
-            blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final))
+            blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final, answer_tool))
             uses = [b for b in blocks if b.get("type") == "tool_use"]
-            answer = next((u for u in uses if u.get("name") == think.ANSWER_TOOL["name"]), None)
+            answer = next((u for u in uses if u.get("name") == answer_tool["name"]), None)
             if answer is not None:
-                return think.parse_choice(answer.get("input"))
+                return parse(answer.get("input"))
             if not uses:
                 # Text instead of a tool call: a JSON action, or plain prose kept as the reply.
-                return think.parse_text_answer(think.blocks_text(blocks))
+                return parse_text(think.blocks_text(blocks))
             if final:
                 break
             messages.append({"role": "assistant", "content": blocks})
@@ -1839,6 +1964,14 @@ class Bot:
                 handled.append(r.get("id", "?"))
             # Other mentions are committed with the turn, once it is journaled.
             self.mark_handled(r)
+        # After the mentions (people who asked the bot come first), the rest of the channel.
+        watch_note = ""
+        if WATCH and REPLY and not hold_thread_mentions:
+            try:
+                watch_note = self.watch_turn()
+            except CallError as exc:  # a canister call failed: the cursor stays, next turn tries again
+                self.log(f"Watching the channel failed: {str(exc)[:300]}")
+                watch_note = f"skipped this turn ({journal_reason(exc)})"
         ids = ", ".join(handled[:10])
         if REPLY:
             note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
@@ -1855,6 +1988,8 @@ class Bot:
             note += f" Weekly thread: {weekly_note}."
         if rollout_note:
             note += f" Rollouts: {rollout_note}."
+        if watch_note:
+            note += f" Channel: {watch_note}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:

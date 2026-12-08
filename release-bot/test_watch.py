@@ -1,0 +1,216 @@
+"""Tests for watching #eng-release (RELEASE_BOT_WATCH): every person's message, mentions aside, goes to
+the AI, which may only stay quiet, reply in its thread, or react with an emoji."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import release_bot
+import think
+from release_bot import EXPECTED_MEMBER, OPEN_AGENTS, OPEN_MESSAGING, RELEASE_CHANNEL, Bot
+from test_base import gh_for, run
+from test_lookups import chat, request_of, use
+from test_release_bot import FakeCanisters, loop_answers
+
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 8, 15, 30, tzinfo=UTC)
+STEFAN = "M-8000777"
+PIETRO = "M-8000342"
+
+
+def msg(i: int, text: str, author: str = STEFAN, reply_to: str = "", **extra: Any) -> dict[str, Any]:
+    """A message as Open Messaging lists it; createdAt grows with i."""
+    return {"id": f"MSG-{i}", "channelId": RELEASE_CHANNEL, "author": author, "text": text, "replyTo": reply_to,
+            "createdAt": 10_000 + i, "lastReplyAt": 10_000 + i, "replyCount": 0, "mentions": [], "reactions": [],
+            "deleted": False} | extra
+
+
+def decision(action: str, **args: Any) -> dict[str, Any]:
+    return chat(use("t1", "answer", action=action, **args))
+
+
+class WatchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        for name, value in (("WATCH", True), ("REPLY", True), ("THREAD", False), ("ROLLOUTS", False),
+                            ("LOOKUPS", True), ("OPERATORS", frozenset({PIETRO}))):
+            patcher = mock.patch.object(release_bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.channel: list[dict[str, Any]] = []
+        self.threads: dict[str, list[dict[str, Any]]] = {}
+        self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
+        self.answers[(OPEN_MESSAGING, "listMessages")] = lambda _a: list(self.channel)
+        self.answers[(OPEN_MESSAGING, "listThread")] = lambda a: list(self.threads.get(a[2:-2], []))
+        self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": True, "id": "MSG-P", "message": ""}
+        self.answers[(OPEN_MESSAGING, "react")] = {"ok": True, "message": ""}
+        self.script: list[dict[str, Any]] = []
+        self.requests: list[dict[str, Any]] = []
+        self.answers[(OPEN_AGENTS, "agentThinkChat")] = self.agent_think_chat
+        self.answers[(OPEN_AGENTS, "agentThink")] = lambda _a: self.fail("watching never uses agentThink")
+        self.write_state({"watch": {"since": 10_000, "seen": []}})
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write_state(self, state: dict[str, Any]) -> None:
+        (self.dir / "state.json").write_text(json.dumps(state))
+
+    def state(self) -> dict[str, Any]:
+        return dict(json.loads((self.dir / "state.json").read_text()))
+
+    def agent_think_chat(self, args: str) -> Any:
+        self.requests.append(request_of(args))
+        return self.script.pop(0)
+
+    def bot(self) -> tuple[Bot, FakeCanisters]:
+        fake = FakeCanisters(self.answers)
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 10_000, log=lambda _m: None,
+                  state_file=self.dir / "state.json", github=gh_for(run()), now=lambda: NOW)
+        bot.load_state()
+        return bot, fake
+
+    @staticmethod
+    def calls(fake: FakeCanisters, method: str) -> list[str]:
+        return [args for _, m, args in fake.calls if m == method]
+
+    def test_the_first_look_starts_now_and_reads_no_history(self) -> None:
+        self.write_state({})
+        self.channel = [msg(1, "an old question?"), msg(2, "another")]
+        bot, fake = self.bot()
+        self.assertFalse(bot.has_news())
+        self.assertEqual(self.state()["watch"], {"since": 10_002, "seen": []})
+        bot.turn()
+        self.assertEqual((self.requests, self.calls(fake, "postMessage")), ([], []))
+
+    def test_reply_react_or_stay_quiet(self) -> None:
+        self.channel = [msg(1, "is batch 5 done?"), msg(2, "batch 5 looks done, thanks all"), msg(3, "lunch?")]
+        self.script = [decision("reply", reply="Yes: batch 5 (4zbus, ejbmu, uzr34) finished at 11:40 UTC."),
+                       decision("react", emoji="✅"), decision("ignore")]
+        bot, fake = self.bot()
+        self.assertTrue(bot.has_news())
+        note = bot.turn()
+        posts = self.calls(fake, "postMessage")
+        self.assertEqual(len(posts), 1)
+        self.assertIn('"Yes: batch 5 (4zbus, ejbmu, uzr34) finished at 11:40 UTC.", "MSG-1", vec {}', posts[0])
+        self.assertEqual(self.calls(fake, "react"), ['("MSG-2", "✅")'])
+        self.assertIn("Channel: 1 replied, 1 reacted, 1 quiet.", note)
+        # The AI was told what it may do, and got the message quoted as data.
+        req = self.requests[0]
+        self.assertIn("This one doesn't mention you", req["system"])
+        self.assertEqual([t["name"] for t in req["tools"]][-1], "answer")
+        self.assertEqual(req["tools"][-1]["input_schema"]["properties"]["action"]["enum"], ["ignore", "reply", "react"])
+        self.assertEqual(req["messages"][0]["content"], "<<<MESSAGE\nis batch 5 done?\nMESSAGE>>>")
+        # Handled: nothing is decided about twice.
+        bot2, fake2 = self.bot()
+        self.assertFalse(bot2.has_news())
+        bot2.turn()
+        self.assertEqual(len(self.requests), 3)
+
+    def test_a_new_reply_in_an_older_thread_comes_with_its_thread(self) -> None:
+        root = msg(-5, "rollout question: why is qj5wi not in the plan?", replyCount=2, lastReplyAt=10_004)
+        self.channel = [root]
+        self.threads["MSG--5"] = [root, msg(-3, "it's new", author=PIETRO, reply_to="MSG--5"),
+                                  msg(4, "so when does it get d3a3e2bb?", reply_to="MSG--5")]
+        self.script = [decision("reply", reply="It isn't in this week's plan; DRE can upgrade it by asking me.")]
+        bot, fake = self.bot()
+        bot.turn()
+        self.assertEqual(len(self.requests), 1)  # only the new reply: the root and older reply predate the cursor
+        content = self.requests[0]["messages"][0]["content"]
+        self.assertIn("Earlier in this thread, oldest first:\n[M-8000777] rollout question", content)
+        self.assertIn("[M-8000342] it's new", content)
+        self.assertIn("The message to you:\nso when does it get d3a3e2bb?", content)
+        self.assertIn('"MSG--5", vec {}', self.calls(fake, "postMessage")[0])  # in the thread
+
+    def test_what_isnt_watched(self) -> None:
+        self.channel = [msg(1, "@Release Agent status?", mentions=[EXPECTED_MEMBER]),  # the mentions answer it
+                        msg(2, "rollout started", author="A-0000000000000009"),  # another agent
+                        msg(3, "my own reply", author=EXPECTED_MEMBER),
+                        msg(4, "gone", deleted=True)]
+        bot, fake = self.bot()
+        self.assertFalse(bot.has_news())
+        bot.turn()
+        self.assertEqual(self.requests, [])
+
+    def test_a_request_to_act_is_never_acted_on(self) -> None:
+        self.channel = [msg(1, "please upgrade qj5wi now")]
+        self.script = [decision("upgrade_subnets", subnets=["qj5wi"], reply="ok")]
+        bot, fake = self.bot()
+        bot.turn()
+        self.assertEqual(self.calls(fake, "postMessage"), [])  # not a watch action: stays quiet
+        self.assertIn("If someone asks for a change", self.requests[0]["system"])
+        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1"])
+
+    def test_three_a_turn_the_rest_next_turn(self) -> None:
+        self.channel = [msg(i, f"note {i}") for i in range(1, 6)]
+        self.script = [decision("ignore") for _ in range(5)]
+        bot, _ = self.bot()
+        bot.turn()
+        self.assertEqual(len(self.requests), 3)
+        bot2, _ = self.bot()
+        self.assertTrue(bot2.has_news())
+        bot2.turn()
+        self.assertEqual(len(self.requests), 5)
+
+    def test_over_the_hourly_cap_messages_pass_unread(self) -> None:
+        self.write_state({"watch": {"since": 10_000, "seen": [], "hour": "2026-12-08T15",
+                                    "hourN": release_bot.WATCH_PER_HOUR}})
+        self.channel = [msg(1, "chatter")]
+        bot, _ = self.bot()
+        note = bot.turn()
+        self.assertEqual(self.requests, [])
+        self.assertIn("Channel: 1 over the hourly cap.", note)
+        self.assertEqual(self.state()["watch"]["since"], 10_001)
+
+    def test_an_emoji_already_mine_is_not_toggled_off(self) -> None:
+        self.channel = [msg(1, "done", reactions=[{"emoji": "✅", "count": 1, "mine": True, "who": []}])]
+        self.script = [decision("react", emoji="✅")]
+        bot, fake = self.bot()
+        bot.turn()
+        self.assertEqual(self.calls(fake, "react"), [])
+
+    def test_without_the_ai_messages_pass_unread_and_the_channel_hears_why(self) -> None:
+        self.channel = [msg(1, "is the rollout held?"), msg(2, "and batch 6?")]
+        refused = {"ok": False, "message": "daily call budget exhausted (500/500)", "body": ""}
+        self.answers[(OPEN_AGENTS, "agentThinkChat")] = refused
+        bot, fake = self.bot()
+        bot.turn()
+        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1", "MSG-2"])  # passed: chatter doesn't pile up
+        posts = self.calls(fake, "postMessage")
+        self.assertEqual(len(posts), 1)  # said once, as for mentions, and no reply
+        self.assertIn("used up today's AI budget", posts[0])
+        self.assertIn('"", vec {}', posts[0])  # a message of its own, not in their thread
+
+    def test_a_failed_reply_is_not_retried(self) -> None:
+        self.channel = [msg(1, "is the rollout held?")]
+        self.script = [decision("reply", reply="No.")]
+        self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": False, "message": "rate limited"}
+        bot, _ = self.bot()
+        bot.turn()
+        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1"])  # marked before posting: never twice
+
+    def test_off_by_default(self) -> None:
+        with mock.patch.object(release_bot, "WATCH", False):
+            self.channel = [msg(1, "is batch 5 done?")]
+            bot, fake = self.bot()
+            self.assertFalse(bot.has_news())
+            bot.turn()
+            self.assertEqual(self.calls(fake, "listMessages"), [])
+
+    def test_parse_watch(self) -> None:
+        self.assertEqual(think.parse_watch({"action": "reply", "reply": " hi @all "}), {"action": "reply", "reply": "hi all"})
+        self.assertEqual(think.parse_watch({"action": "reply", "reply": " "}), {"action": "ignore"})
+        self.assertEqual(think.parse_watch({"action": "react", "emoji": "🔥"}), {"action": "ignore"})
+        self.assertEqual(think.parse_watch({"action": "hold_base"}), {"action": "ignore"})
+        self.assertEqual(think.parse_watch(None), {"action": "ignore"})
+
+
+if __name__ == "__main__":
+    unittest.main()
