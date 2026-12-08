@@ -163,6 +163,20 @@ class Airflow:
                 return out
         raise AirflowError(f"Airflow GET /api/v1/dags/{dag_id}/dagRuns: more than {max_pages * page} unfinished runs")
 
+    def runs_since(self, since: Any, dag_id: str = DEPLOY_DAG, page: int = 100, max_pages: int = 20) -> list[str]:
+        """The ids of every run of `dag_id` (in any state) whose logical date is `since` (a datetime) or later."""
+        when = urllib.parse.quote(since.isoformat(), safe="")
+        out: list[str] = []
+        for n in range(max_pages):
+            got = self.api("GET", f"/dags/{dag_id}/dagRuns?execution_date_gte={when}&limit={page}&offset={n * page}")
+            runs = got.get("dag_runs")
+            rows = [str(r.get("dag_run_id", "")) for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+            out.extend(rows)
+            total = got.get("total_entries")
+            if len(rows) < page or (isinstance(total, int) and len(out) >= total):
+                return out
+        raise AirflowError(f"Airflow GET /api/v1/dags/{dag_id}/dagRuns: more than {max_pages * page} runs since {since}")
+
     def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = DEPLOY_DAG) -> bool:
         """Start a run of `dag_id` named `run_id` with `conf` as its params. True when it started now,
         False when a run of that name exists already (started before: the same request again)."""

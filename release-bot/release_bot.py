@@ -1698,9 +1698,6 @@ class Bot:
         # The runs started each day, by run id: a run Airflow already has (a crash before the state
         # was saved, then the same message again) is counted once.
         started = {d: list(ids) for d, ids in (self.state.get("upgrades") or {}).items() if isinstance(ids, list)}
-        if len(started.get(day, [])) + len(todo) > MAX_UPGRADES_PER_DAY:
-            return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
-                    f"{by_hand}")
         names = ", ".join(f"{sid[:5]} to GuestOS {sub_rev[:8]}" for sid, sub_rev, _ in todo)
         allowed, why = self.rules_allow(f"upgrade subnets {names} from {rollouts.short(start)}", w, {})
         if not allowed:
@@ -1721,9 +1718,18 @@ class Bot:
             queued = {(str((x.get("conf") or {}).get("subnet_id")), str((x.get("conf") or {}).get("git_revision"))):
                       str(x.get("dag_run_id", "")) for x in af.unfinished_runs()
                       if (x.get("conf") or {}).get("simulate") is False}  # a simulation upgrades nothing
+            # Today's runs of mine, from Airflow too (finished ones included): a lost state can't lift the cap.
+            midnight = dt.datetime.combine(now.date(), dt.time(), tzinfo=dt.timezone.utc)
+            for run_id in af.runs_since(midnight):
+                if run_id.startswith("release-bot__") and run_id not in started.get(day, []):
+                    started.setdefault(day, []).append(run_id)
         except airflow.AirflowError as exc:
             self.log(f"Upgrade not started: {exc}")
             return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
+        new = [sid for sid, sub_rev, _ in todo if (sid, sub_rev) not in queued]  # only these start a run
+        if len(started.get(day, [])) + len(new) > MAX_UPGRADES_PER_DAY:
+            return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
+                    f"{by_hand}")
         when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
         ok: list[str] = []
         for sid, sub_rev, where in todo:

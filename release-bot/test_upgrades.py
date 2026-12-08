@@ -50,7 +50,8 @@ class FakeAirflow:
     def __init__(self, paused: tuple[str, ...] = (), post_status: int = 200) -> None:
         self.paused = set(paused)
         self.post_status = post_status
-        self.runs: dict[str, dict[str, Any]] = {}
+        self.runs: dict[str, dict[str, Any]] = {}  # queued: none finishes during a test
+        self.done: list[str] = []  # runs that finished earlier today
         self.calls: list[tuple[str, str]] = []
 
     def __call__(self, req: Any, timeout: float = 0) -> Any:
@@ -63,9 +64,13 @@ class FakeAirflow:
         dag_id = m.group(1)
         if m.group(2) and req.get_method() == "GET":  # every run here is still queued
             q = urllib.parse.parse_qs(m.group(3)[1:])
-            assert q["state"] == ["queued", "running"], path
             limit, offset = int(q["limit"][0]), int(q["offset"][0])
-            rows = [{"dag_run_id": k, "conf": v} for k, v in self.runs.items()]
+            rows: list[dict[str, Any]]
+            if "execution_date_gte" in q:  # today's runs, finished ones too
+                rows = [{"dag_run_id": k} for k in [*self.done, *self.runs]]
+            else:
+                assert q["state"] == ["queued", "running"], path
+                rows = [{"dag_run_id": k, "conf": v} for k, v in self.runs.items()]
             return io.BytesIO(json.dumps({"dag_runs": rows[offset:offset + limit], "total_entries": len(rows)}).encode())
         if m.group(2):
             if self.post_status != 200:
@@ -425,6 +430,20 @@ class BotUpgradeTest(unittest.TestCase):
         upgrades = json.loads((self.dir / "state.json").read_text())["upgrades"]
         self.assertEqual(list(upgrades), ["2026-12-07"])  # older days are dropped
         self.assertEqual(len(upgrades["2026-12-07"]), 6)
+
+    def test_the_cap_counts_todays_runs_in_airflow_after_a_lost_state(self) -> None:
+        self.airflow.done = [f"release-bot__s{i}__MSG-{i}" for i in range(6)] + ["someone-else"]
+        self.assertIn("I start at most 6 subnet upgrades a day", self.ask("qj5wi"))
+        self.assertEqual(self.airflow.runs, {})
+
+    def test_a_subnet_on_its_way_doesnt_count_against_the_cap(self) -> None:
+        self.assertIn("Started the upgrade", self.ask("qj5wi"))  # one of mine, queued
+        (self.dir / "state.json").write_text("{}")
+        self.airflow.done = [f"release-bot__s{i}__MSG-{i}" for i in range(4)]  # 4 + qj5wi's = 5 today
+        text = self.ask("qj5wi", "pae4o", mid="MSG-30")  # only pae4o is new: the sixth
+        self.assertIn("for pae4o (moved up from batch 2", text)
+        self.assertIn("qj5wi already has an upgrade", text)
+        self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 6)
 
     def test_standing_instructions_are_asked_and_fail_closed(self) -> None:
         (self.dir / "state.json").write_text(json.dumps({"rules": ["no upgrades outside the plan this week"]}))
