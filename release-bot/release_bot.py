@@ -1708,7 +1708,8 @@ class Bot:
             # An upgrade already queued or running for a subnet (another message asked first) is reused:
             # two runs could both find no proposal and both submit one.
             queued = {(str((x.get("conf") or {}).get("subnet_id")), str((x.get("conf") or {}).get("git_revision"))):
-                      str(x.get("dag_run_id", "")) for x in af.unfinished_runs()}
+                      str(x.get("dag_run_id", "")) for x in af.unfinished_runs()
+                      if (x.get("conf") or {}).get("simulate") is False}  # a simulation upgrades nothing
         except airflow.AirflowError as exc:
             self.log(f"Upgrade not started: {exc}")
             return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"

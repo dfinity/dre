@@ -330,6 +330,11 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn(f"qj5wi already has an upgrade to GuestOS d3a3e2bb on its way: {airflow.BASE}", text)
         self.assertEqual(sorted(c["subnet_id"] for c in self.airflow.runs.values()), [PAE4O, QJ5WI])
 
+    def test_a_simulation_on_its_way_is_not_an_upgrade(self) -> None:
+        self.airflow.runs["someone__qj5wi"] = {"subnet_id": QJ5WI, "git_revision": REV, "simulate": True}
+        self.assertIn("Started the upgrade to GuestOS d3a3e2bb now for qj5wi", self.ask("qj5wi"))
+        self.assertEqual(len(self.airflow.runs), 2)
+
     def test_overlapping_rollouts_pick_no_version(self) -> None:
         newer = this_week()
         newer["name"], newer["dispatch_time"] = "rc--2026-12-10_03-20", "2026-12-07T09:30:00Z"
