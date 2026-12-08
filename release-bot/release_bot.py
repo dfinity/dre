@@ -985,28 +985,67 @@ class Bot:
                 if isinstance(r, dict)]
         if "since" not in st:
             latest = max([to_int(r.get("createdAt", 0)) for r in rows] + [self.now_ns()])
-            self.state["watch"] = {"since": latest, "seen": []}
+            # Messages at the cursor's own time count as seen: the cursor is inclusive (below).
+            at = [str(r.get("id")) for r in rows if to_int(r.get("createdAt", 0)) == latest]
+            self.state["watch"] = {"since": latest, "seen": at}
             self.save_state()
             return []
+        # Inclusive: several messages may share the cursor's time; `seen` tells the handled ones apart.
         since, seen = to_int(st["since"]), set(st.get("seen") or [])
+        # Each thread's lastReplyAt when it was last read with nothing left to decide in it: a thread
+        # whose only new reply is the bot's own (or a mention, or an agent's) isn't read again.
+        read = {k: to_int(v) for k, v in (st.get("threads") or {}).items()}
         weekly_roots: set[str] = set()
         if THREAD:
             weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
                                         (self.state.get("weekly") or {}).get("root")] if r}
-        found: dict[str, dict[str, Any]] = {}
+
+        def wanted(m: dict[str, Any]) -> bool:
+            return (to_int(m.get("createdAt", 0)) >= since and str(m.get("id")) not in seen
+                    and m.get("channelId", RELEASE_CHANNEL) == RELEASE_CHANNEL and not m.get("deleted")
+                    and is_person(str(m.get("author", ""))) and not mentions_me(m)
+                    and not ({str(m.get("id")), str(m.get("replyTo") or "")} & weekly_roots))
+
+        out = [r for r in rows if wanted(r)]
+        now_read = {}
         for r in rows:
-            found[str(r.get("id"))] = r
-            if to_int(r.get("replyCount", 0)) > 0 and to_int(r.get("lastReplyAt", 0)) > since \
-                    and str(r.get("id")) not in weekly_roots:
-                for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(str(r['id']))})", query=True):
-                    if isinstance(t, dict) and t.get("replyTo"):
-                        found[str(t.get("id"))] = t
-        out = [m for m in found.values()
-               if to_int(m.get("createdAt", 0)) > since and str(m.get("id")) not in seen
-               and m.get("channelId", RELEASE_CHANNEL) == RELEASE_CHANNEL and not m.get("deleted")
-               and is_person(str(m.get("author", ""))) and not mentions_me(m)
-               and not ({str(m.get("id")), str(m.get("replyTo") or "")} & weekly_roots)]
+            rid, last = str(r.get("id")), to_int(r.get("lastReplyAt", 0))
+            if to_int(r.get("replyCount", 0)) == 0 or last < since or rid in weekly_roots:
+                continue
+            if read.get(rid, -1) >= last:
+                now_read[rid] = read[rid]  # nothing new since it was last read
+                continue
+            new = [t for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(rid)})", query=True)
+                   if isinstance(t, dict) and t.get("replyTo") and wanted(t)]
+            out += new
+            if not new:
+                now_read[rid] = last  # read, nothing to decide: not again until a new reply
+        if now_read != read:
+            self.state["watch"] = {**st, "threads": now_read}  # only threads still on the page
+            self.save_state()
         return sorted(out, key=lambda m: to_int(m.get("createdAt", 0)))
+
+    def watch_context(self, m: dict[str, Any]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """The rest of a watched message's thread, as (who, text): the messages before it, and those after
+        (a colleague may have answered already). Empty for a top-level message without replies."""
+        root = str(m.get("replyTo") or "")
+        if not root and to_int(m.get("replyCount", 0)) == 0:
+            return [], []
+        try:
+            thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root or str(m.get('id')))})", query=True)
+        except CallError as exc:
+            self.log(f"Thread not read for context: {str(exc)[:200]}")
+            return [], []
+        at = to_int(m.get("createdAt", 0))
+        before: list[tuple[str, str]] = []
+        after: list[tuple[str, str]] = []
+        for t in sorted((t for t in thread if isinstance(t, dict)), key=lambda t: to_int(t.get("createdAt", 0))):
+            if t.get("id") == m.get("id") or t.get("deleted"):
+                continue
+            author = str(t.get("author", "?"))
+            row = ("you (Release Agent)" if author == EXPECTED_MEMBER else author, str(t.get("text", "")))
+            (before if to_int(t.get("createdAt", 0)) < at else after).append(row)
+        return before, after
 
     def watch_done(self, m: dict[str, Any]) -> None:
         """Mark a watched message handled, before anything is said about it: never twice."""
@@ -1021,7 +1060,7 @@ class Bot:
         agentThinkChat (lookups); without it the bot stays quiet."""
         if not LOOKUPS or (self.chat_off_until is not None and self.now() < self.chat_off_until):
             return {"action": "ignore"}
-        text = think.with_thread(str(m.get("text", "")), self.earlier_in_thread(m))
+        text = think.with_thread_around(str(m.get("text", "")), *self.watch_context(m))
         look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
                                opener=self.opener, now=self.now)
         self.chat_calls = 0
@@ -1072,7 +1111,10 @@ class Bot:
                 counts["replied"] += 1
             elif d["action"] == "react" and not any(r.get("emoji") == d["emoji"] and r.get("mine")
                                                     for r in m.get("reactions") or [] if isinstance(r, dict)):
-                self.call(OPEN_MESSAGING, "react", f"({candid_text(str(m['id']))}, {candid_text(d['emoji'])})")
+                res = self.call(OPEN_MESSAGING, "react", f"({candid_text(str(m['id']))}, {candid_text(d['emoji'])})")
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise CallError(f"react refused: {(res or {}).get('message', '') if isinstance(res, dict) else res}",
+                                    safe="react refused")
                 counts["reacted"] += 1
             else:
                 counts["quiet"] += 1

@@ -86,7 +86,7 @@ class WatchTest(unittest.TestCase):
         self.channel = [msg(1, "an old question?"), msg(2, "another")]
         bot, fake = self.bot()
         self.assertFalse(bot.has_news())
-        self.assertEqual(self.state()["watch"], {"since": 10_002, "seen": []})
+        self.assertEqual(self.state()["watch"], {"since": 10_002, "seen": ["MSG-2"]})
         bot.turn()
         self.assertEqual((self.requests, self.calls(fake, "postMessage")), ([], []))
 
@@ -204,7 +204,56 @@ class WatchTest(unittest.TestCase):
             bot.turn()
             self.assertEqual(self.calls(fake, "listMessages"), [])
 
+    def test_messages_sharing_a_time_are_all_decided(self) -> None:
+        self.channel = [msg(1, f"note {c}", id=f"MSG-{c}", createdAt=10_001) for c in "abcd"]
+        self.script = [decision("ignore") for _ in range(4)]
+        bot, _ = self.bot()
+        bot.turn()
+        self.assertEqual(len(self.requests), 3)
+        bot2, _ = self.bot()
+        bot2.turn()
+        self.assertEqual(len(self.requests), 4)  # the fourth, at the cursor's own time, isn't dropped
+        self.assertEqual(sorted(self.state()["watch"]["seen"]), ["MSG-a", "MSG-b", "MSG-c", "MSG-d"])
+
+    def test_a_thread_whose_only_news_is_the_bots_reply_isnt_read_again(self) -> None:
+        root = msg(1, "is batch 5 done?", replyCount=1, lastReplyAt=10_002)
+        self.channel = [root]
+        self.threads["MSG-1"] = [root, msg(2, "Yes.", author=EXPECTED_MEMBER, reply_to="MSG-1")]
+        self.script = [decision("ignore")]
+        bot, fake = self.bot()
+        bot.turn()
+        bot2, fake2 = self.bot()
+        self.assertFalse(bot2.has_news())
+        self.assertFalse(bot2.has_news())
+        self.assertEqual(self.calls(fake2, "listThread"), [])  # read in the first turn, remembered since
+        self.threads["MSG-1"].append(msg(3, "and batch 6?", reply_to="MSG-1"))
+        root["lastReplyAt"], root["replyCount"] = 10_003, 2
+        self.assertTrue(bot2.has_news())  # a new reply: read again
+
+    def test_the_ai_sees_what_was_said_after_the_message(self) -> None:
+        root = msg(1, "is the rollout held?", replyCount=1, lastReplyAt=10_002)
+        self.channel = [root]
+        self.threads["MSG-1"] = [root, msg(2, "no, batch 5 is going", author=PIETRO, reply_to="MSG-1")]
+        self.script = [decision("ignore"), decision("ignore")]
+        bot, _ = self.bot()
+        bot.turn()
+        content = self.requests[0]["messages"][0]["content"]
+        self.assertIn("is the rollout held?\n\nSince then in this thread, oldest first:\n[M-8000342] no, batch 5 is going",
+                      content)
+        self.assertIn("if someone already answered, stay quiet", self.requests[0]["system"])
+
+    def test_a_refused_reaction_isnt_counted(self) -> None:
+        self.channel = [msg(1, "done")]
+        self.script = [decision("react", emoji="✅")]
+        self.answers[(OPEN_MESSAGING, "react")] = {"ok": False, "message": "nope"}
+        bot, _ = self.bot()
+        note = bot.turn()
+        self.assertIn("Channel: skipped this turn", note)
+        self.assertNotIn("reacted", note)
+
     def test_parse_watch(self) -> None:
+        for bad in (None, ["x"], {"a": 1}, 3):
+            self.assertEqual(think.parse_watch({"action": "reply", "reply": bad}), {"action": "ignore"}, bad)
         self.assertEqual(think.parse_watch({"action": "reply", "reply": " hi @all "}), {"action": "reply", "reply": "hi all"})
         self.assertEqual(think.parse_watch({"action": "reply", "reply": " "}), {"action": "ignore"})
         self.assertEqual(think.parse_watch({"action": "react", "emoji": "🔥"}), {"action": "ignore"})
