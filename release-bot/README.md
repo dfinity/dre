@@ -92,18 +92,23 @@ With `RELEASE_BOT_WATCH=1` the bot reads every person's message in `#eng-release
 - Each message is taken off the queue before anything is said about it, so nothing is answered twice; an emoji the bot already put on a message isn't put again (`react` toggles).
 - Without the AI (budget spent, no route), watched messages pass unread, and the channel hears why once a day, as for mentions.
 
-## Upgrading a subnet outside the rollout (off by default)
+## Changing the rollout in progress (off by default)
 
-With `RELEASE_BOT_UPGRADES=1` and the Airflow login (the same `release-bot-airflow` secret as pausing), an operator can ask the bot to upgrade subnets sooner than their batch, or ones the week's rollout plan doesn't have (a subnet created after Sunday's plan): "please upgrade pae4o and qj5wi today". The AI names the subnets (`upgrade_subnets`); the code decides and acts:
+With `RELEASE_BOT_RESCHEDULE=1` and the Airflow login (the same `release-bot-airflow` secret as pausing), an operator can ask the bot to put subnets in another batch of the week's rollout, or to add a subnet the plan doesn't have (one created after Sunday's plan): "please add qj5wi to tomorrow's first batch". The AI names the subnets and the target batch (`reschedule`); the code decides and acts (`reschedule.py`).
 
-- The version is always the GuestOS revision of the rollout in progress, read from the rollout dashboard, never one from the message; a simulated rollout never counts. No rollout in progress: nothing to upgrade to.
-- A subnet is found in the rollout's plan by its id or prefix, or else on IC mainnet by its replicas' `ic_replica_info` (`victoria.mainnet`); an ambiguous or unknown one is said, not guessed.
-- Left alone, each said: a subnet its batch already upgraded or started on, one whose batch starts within 30 minutes of the asked time anyway, the NNS subnet (DRE's), and the signing subnet uzr34 and its backup pzp6e (the rollout keeps them a day apart; the one-subnet DAG doesn't).
-- Not while two real rollouts overlap (the newer waits for the older; the one-subnet DAG has no such gate), nor while the rollout's plan isn't out yet. A subnet that already has an upgrade queued or running in `deploy_ic_os_to_mainnet_subnet` (asked for in another message) gets that run, not a second one.
-- Not while `rollout_ic_os_to_mainnet_subnets` is paused (by DRE, or by the bot for an alert), nor while `deploy_ic_os_to_mainnet_subnet` is paused; not when DRE's standing instructions say no (asked as for the other automatic steps; fails closed); at most 6 subnets a day, at most 3 a message, always starting now: a run waiting for a later time wouldn't notice the rollout being paused meanwhile, so the AI isn't offered a start time at all. A subnet with an unfinished run to another version is left for DRE to settle.
-- For each subnet it starts a run of dre-airflow's `deploy_ic_os_to_mainnet_subnet` (`simulate` off, the run named after the subnet and the message, so the same message never starts it twice). That DAG waits for the version's election and the start time, submits the subnet's proposal unless one exists, asks DRE to vote, and waits for the upgrade and for the subnet's alerts to clear, as a batch does. The rollout's own batch then finds the proposal (`CreateSubnetUpdateProposalIdempotently`) and doesn't submit another.
+A running Airflow rollout can't have its plan edited: the plan is the run's conf, read once by its `schedule` task. So the bot replaces the run:
 
-DRE still votes on every proposal. The answer in the thread names each subnet, where it stood in the plan, and its Airflow run.
+1. It writes the plan of what's left (every batch of `rollout_ic_os_to_mainnet_subnets` not started yet, with its number, time and each subnet's revision, as the rollout dashboard shows them) with the change applied, in dre-airflow's plan format (as JSON, which the DAG's YAML loader reads; day names as the new run will resolve them).
+2. It starts a new run (`<old run>_rescheduled_at_<time>`) with that plan and the old run's other params (`git_revision`, `simulate`), and says so in the thread.
+3. At the next turns it checks the new run: once its `schedule` task succeeded and the dashboard shows exactly the batches, times and subnets asked for, and no batch of the old run started meanwhile, it marks the old run failed (the rollout watch doesn't call that trouble); the new run's `wait_for_other_rollouts` then lets it go on, and the bot says it's done. If the plan comes out different, Airflow refuses it, or it isn't out within 20 minutes, the bot marks the new run failed and the old one goes on as it was.
+
+Subnets already upgraded are just left out; one already on its way would be found by `CreateSubnetUpdateProposalIdempotently`. The standard engine steps run again from the old params and are no-ops where already reached (`CreateStandardEngineProposalIdempotently`).
+
+The bot won't:
+- move the NNS subnet, uzr34 or pzp6e (the rollout keeps the last two a day apart), a subnet already upgraded or being upgraded, or into a batch that has started;
+- change the rollout while a batch is being upgraded, when the next batch starts within 15 minutes, while the rollout is paused in Airflow or two rollouts are in progress, while another change is under way, or when DRE's standing instructions say no.
+
+DRE still votes on every proposal.
 
 ## DRE's instructions
 
@@ -116,7 +121,7 @@ Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instru
 | `hold_base` / `resume_base` | stops or restarts the base step for this week |
 | `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
 | `check_prs` | the weekly PR check |
-| `upgrade_subnets` | upgrades the named subnets outside the rollout's batches (above), with its own checks |
+| `reschedule` | puts the named subnets in another batch of the rollout in progress, or adds new ones, by replacing its run (above) |
 | `none` | a short answer; for a change none of the actions makes, it says so plainly and who can make it |
 
 A mention written as a reply in a thread comes with the thread: the AI gets the earlier messages (the last 8, each cut to 400 characters, with their authors' member ids), quoted as data like the mention, so "@Release Agent check this" under someone's request means that request. Messages after the mention, and deleted ones, are left out.
@@ -162,7 +167,7 @@ Environment variables:
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
 | `RELEASE_BOT_PAUSE` | `0` | `1` pauses the rollout on a new page alert on a subnet it upgraded (needs the credentials file) |
 | `RELEASE_BOT_WATCH` | `0` | `1` reads every person's message in `#eng-release` and replies or reacts where the AI says it helps (never acts) |
-| `RELEASE_BOT_UPGRADES` | `0` | `1` lets operators ask for subnets to be upgraded outside the rollout's batches (needs the credentials file) |
+| `RELEASE_BOT_RESCHEDULE` | `0` | `1` lets operators change the rollout in progress: move subnets between batches or add new ones (needs the credentials file) |
 | `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` | `/var/run/release-bot-airflow/credentials` | Airflow login: `user:password`, two lines, `username=`/`password=` lines, or JSON |
 | `RELEASE_BOT_AIRFLOW_URL` | `https://airflow.dm1-dre1.dfinity.network` | Airflow's webserver |
 | `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |
@@ -187,7 +192,7 @@ The deployment for `dm1-dre1` is `bases/apps/release-bot` in `dfinity-ops/k8s`.
 
 - **Security sign-off on AI use** before `RELEASE_BOT_OPERATORS` is set in the deployment. With it empty, no turn calls `agentThink`: standing instructions can only be added through it.
 - **A GitHub token** for `dfinity/dre` (contents and pull requests: write), so the base step opens its PR instead of asking DRE to.
-- **Airflow permission to start runs** for `upgrade_subnets`: the `release-bot-airflow` login must be allowed to create DAG runs of `deploy_ic_os_to_mainnet_subnet` (pausing only needed to edit DAGs). Without it the bot says the start failed (HTTP 403) and that DRE can start it by hand.
+- **Airflow permissions** for `reschedule`: the `release-bot-airflow` login must be allowed to trigger runs of `rollout_ic_os_to_mainnet_subnets` and set a run's state (pausing only needed to edit DAGs). Without them the bot says what failed and that DRE can change the rollout by hand.
 - The request tools: confirming a build in the thread and opening the `feature-builds.yaml` PR. Until then the weekly thread only informs, and DRE confirms.
 
 The Open Messaging grant is in place (approved 2026-12-02): the agent is a member of `#eng-release` and sees no other channel.

@@ -5,7 +5,7 @@ load("@//tools/python:py_oci_image.bzl", "py_oci_image")
 
 py_library(
     name = "release_bot_lib",
-    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "rollouts.py", "think.py", "weekly.py"],
+    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
     imports = ["."],
     tags = ["typecheck"],
 )
@@ -13,7 +13,7 @@ py_library(
 py_binary(
     name = "release-bot",
     main = "release_bot.py",
-    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "rollouts.py", "think.py", "weekly.py"],
+    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
     # release_bot.py imports weekly as a top-level module; the binary
     # doesn't put its own directory on sys.path otherwise.
     imports = ["."],
@@ -85,9 +85,9 @@ py_test(
 )
 
 py_test(
-    name = "upgrades_test",
-    srcs = ["test_upgrades.py", "test_pause.py", "test_rollouts.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
-    main = "test_upgrades.py",
+    name = "reschedule_test",
+    srcs = ["test_reschedule.py", "test_pause.py", "test_rollouts.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
+    main = "test_reschedule.py",
     tags = ["typecheck"],
     deps = [":release_bot_lib"],
 )
