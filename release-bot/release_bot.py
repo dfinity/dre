@@ -138,9 +138,6 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
 UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
 MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all requests together
-# Upgrades start now: a run waiting for a later start time would submit its proposal even if the
-# rollout were paused meanwhile (the one-subnet DAG doesn't look). A start this close counts as now.
-UPGRADE_AHEAD_MAX = dt.timedelta(minutes=5)
 # A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
 BATCH_SOON = dt.timedelta(minutes=30)
 # Subnets the bot never upgrades outside the rollout, and why: the NNS subnet goes last and with
@@ -1643,14 +1640,9 @@ class Bot:
         if not rollouts.batches(r) or r.get("state") == "preparing":
             # Without its plan, every subnet would look "not in the plan" and skip the batch checks.
             return "The rollout is still being prepared and its plan isn't out yet, so I can't place subnets in it. Please ask again shortly."
+        # Upgrades start now, always: a run waiting for a later time wouldn't notice the rollout being
+        # paused meanwhile (the one-subnet DAG doesn't look), so the AI isn't offered a start time.
         start = now
-        if choice.get("start") == think.INVALID_START:
-            return "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC."
-        if choice.get("start"):
-            asked = dt.datetime.fromisoformat(choice["start"])
-            if asked - now > UPGRADE_AHEAD_MAX:
-                return ("I only start upgrades right away: a run waiting for a later time wouldn't notice if the "
-                        "rollout were paused meanwhile. Please ask me again at that time.")
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
         todo: list[tuple[str, str, str]] = []  # (subnet id, its GuestOS revision, where it stands in the plan)
         said: list[str] = []

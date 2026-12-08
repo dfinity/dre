@@ -16,7 +16,6 @@ the AI answers in one agentThink call from the facts alone.
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import re
 from typing import Any
@@ -33,8 +32,8 @@ ACTIONS = {
     "check_prs": "say whether the dfinity/ic PRs in the message are in this week's release candidate",
     "upgrade_subnets": "upgrade the named subnets to the GuestOS version of the rollout in progress, outside its "
                        "batches: to upgrade a subnet sooner than its batch, or one the rollout plan doesn't have "
-                       "(a new subnet). Give their ids or 5-letter prefixes in `subnets`, and `start` if they "
-                       "asked for a time. Each one gets its own NNS proposal, which DRE votes on as usual",
+                       "(a new subnet). Give their ids or 5-letter prefixes in `subnets`. The upgrades start right "
+                       "away; each one gets its own NNS proposal, which DRE votes on as usual",
     "none": "just answer: a question, or a change none of the other actions makes. Then say plainly that you "
             "can't do it, and who can (usually DRE)",
 }
@@ -42,7 +41,6 @@ MAX_RULES = 10
 MAX_RULE_CHARS = 200
 MAX_REPLY_CHARS = 700
 MAX_UPGRADE_SUBNETS = 3  # subnets one message may ask to upgrade
-INVALID_START = "invalid"  # upgrade_subnets' start when the AI gave one that isn't a time
 SUBNET_ARG_RE = re.compile(r"^[a-z0-9]{5}(-[a-z0-9]{5}){0,9}(-[a-z0-9]{3})?\Z")
 # Earlier messages of the thread given to the AI with a mention in it: how many, how long each.
 MAX_THREAD_MESSAGES = 8
@@ -61,7 +59,7 @@ A DRE operator wrote to you. Pick ONE action from this list:
 {actions}
 
 Answer with only a JSON object, no other text:
-{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for upgrade_subnets>"], "start": "<UTC time, ISO 8601, for upgrade_subnets, if they asked for one>", "reply": "<your answer to them>"}}
+{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for upgrade_subnets>"], "reply": "<your answer to them>"}}
 
 {REQUESTS}
 
@@ -102,8 +100,6 @@ ANSWER_TOOL: dict[str, Any] = {
             "rule_number": {"type": "integer", "description": "for remove_rule"},
             "subnets": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_UPGRADE_SUBNETS,
                         "description": "for upgrade_subnets: subnet ids or their 5-letter prefixes"},
-            "start": {"type": "string", "description": "for upgrade_subnets, if they asked for a time: "
-                                                       "when to start, in UTC, ISO 8601"},
             "reply": {"type": "string", "description": "what they read"},
         },
     },
@@ -282,25 +278,9 @@ def parse_choice(data: Any) -> dict[str, Any]:
         if not names or len(names) > MAX_UPGRADE_SUBNETS or not all(SUBNET_ARG_RE.match(n) for n in names):
             return {"action": "none", "reply": ""}
         out["subnets"] = list(dict.fromkeys(names))
-        raw_start = data.get("start")
-        if raw_start is not None and not (isinstance(raw_start, str) and not raw_start.strip()):
-            start = parse_start(raw_start)  # None for anything but a readable time, a number included
-            # A time given but unreadable is not "now": the bot asks again instead.
-            out["start"] = start.isoformat() if start is not None else INVALID_START
     if action == "none" or data.get("reply"):
         out["reply"] = clean(str(data.get("reply", "")), MAX_REPLY_CHARS)
     return out
-
-
-def parse_start(value: Any) -> dt.datetime | None:
-    """A start time the AI gave, in UTC; a time without a zone is UTC. None when there is none or it isn't one."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        when = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return (when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc)
 
 
 def parse_decision(text: str) -> tuple[bool, str]:
