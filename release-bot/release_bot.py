@@ -1082,10 +1082,9 @@ class Bot:
 
     def watch_context(self, m: dict[str, Any]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
         """The rest of a watched message's thread, as (who, text): the messages before it, and those after
-        (a colleague may have answered already). Empty for a top-level message without replies."""
+        (a colleague may have answered already), read now rather than when it was queued."""
         root = str(m.get("replyTo") or "")
-        if not root and to_int(m.get("replyCount", 0)) == 0:
-            return [], []
+        # Always read the thread as it is now: a queued message may have been answered since it was queued.
         try:
             thread = self.call(OPEN_MESSAGING, "listThread", f"({candid_text(root or str(m.get('id')))})", query=True)
         except CallError as exc:

@@ -326,6 +326,17 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(queued[-2:], ["MSG-5", "MSG-10"])  # the late reply isn't lost
         self.assertEqual(self.state()["watch"]["deferred"], [])
 
+    def test_an_answer_given_while_queued_is_seen(self) -> None:
+        self.channel = [msg(i, f"q{i}") for i in range(1, 5)]
+        self.script = [decision("ignore") for _ in range(4)]
+        bot, _ = self.bot()
+        bot.turn()  # MSG-4 waits in the queue, with no replies yet
+        self.threads["MSG-4"] = [self.channel[3], msg(5, "answered: yes", author=PIETRO, reply_to="MSG-4")]
+        bot2, _ = self.bot()
+        bot2.turn()
+        self.assertIn("Since then in this thread, oldest first:\n[M-8000342] answered: yes",
+                      self.requests[3]["messages"][0]["content"])
+
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):
             self.assertEqual(think.parse_watch({"action": "reply", "reply": bad}), {"action": "ignore"}, bad)
