@@ -55,7 +55,7 @@ class WatchTest(unittest.TestCase):
         self.requests: list[dict[str, Any]] = []
         self.answers[(OPEN_AGENTS, "agentThinkChat")] = self.agent_think_chat
         self.answers[(OPEN_AGENTS, "agentThink")] = lambda _a: self.fail("watching never uses agentThink")
-        self.write_state({"watch": {"since": 10_000, "seen": []}})
+        self.write_state({"watch": {"since": 10_000, "known": [], "queue": []}})
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -65,6 +65,12 @@ class WatchTest(unittest.TestCase):
 
     def state(self) -> dict[str, Any]:
         return dict(json.loads((self.dir / "state.json").read_text()))
+
+    def decided(self) -> list[str]:
+        """The ids of the watched messages already decided about (queued once, no longer queued), in order."""
+        st = self.state()["watch"]
+        queued = {m["id"] for m in st.get("queue", [])}
+        return [i for i in st.get("known", []) if i not in queued]
 
     def list_messages(self, args: str) -> list[dict[str, Any]]:
         """listMessages(channel, beforeId, limit): the newest `limit` before `beforeId`, oldest first."""
@@ -92,9 +98,10 @@ class WatchTest(unittest.TestCase):
     def test_the_first_look_starts_now_and_reads_no_history(self) -> None:
         self.write_state({})
         self.channel = [msg(1, "an old question?"), msg(2, "another")]
-        bot, fake = self.bot()
+        bot, fake = self.bot(now_ns=20_000)
         self.assertFalse(bot.has_news())
-        self.assertEqual(self.state()["watch"], {"since": 10_002, "seen": ["MSG-2"]})
+        self.assertEqual(self.state()["watch"], {"since": 20_000, "known": [], "queue": []})
+        self.assertFalse(bot.has_news())  # still nothing: both are older than the cursor
         bot.turn()
         self.assertEqual((self.requests, self.calls(fake, "postMessage")), ([], []))
 
@@ -154,7 +161,7 @@ class WatchTest(unittest.TestCase):
         bot.turn()
         self.assertEqual(self.calls(fake, "postMessage"), [])  # not a watch action: stays quiet
         self.assertIn("If someone asks for a change", self.requests[0]["system"])
-        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1"])
+        self.assertEqual(self.decided(), ["MSG-1"])
 
     def test_three_a_turn_the_rest_next_turn(self) -> None:
         self.channel = [msg(i, f"note {i}") for i in range(1, 6)]
@@ -168,7 +175,7 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 5)
 
     def test_over_the_hourly_cap_messages_pass_unread(self) -> None:
-        self.write_state({"watch": {"since": 10_000, "seen": [], "hour": "2026-12-08T15",
+        self.write_state({"watch": {"since": 10_000, "known": [], "queue": [], "hour": "2026-12-08T15",
                                     "hourN": release_bot.WATCH_PER_HOUR}})
         self.channel = [msg(1, "chatter")]
         bot, _ = self.bot()
@@ -190,7 +197,7 @@ class WatchTest(unittest.TestCase):
         self.answers[(OPEN_AGENTS, "agentThinkChat")] = refused
         bot, fake = self.bot()
         bot.turn()
-        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1", "MSG-2"])  # passed: chatter doesn't pile up
+        self.assertEqual(self.decided(), ["MSG-1", "MSG-2"])  # passed: chatter doesn't pile up
         posts = self.calls(fake, "postMessage")
         self.assertEqual(len(posts), 1)  # said once, as for mentions, and no reply
         self.assertIn("used up today's AI budget", posts[0])
@@ -202,7 +209,7 @@ class WatchTest(unittest.TestCase):
         self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": False, "message": "rate limited"}
         bot, _ = self.bot()
         bot.turn()
-        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1"])  # marked before posting: never twice
+        self.assertEqual(self.decided(), ["MSG-1"])  # marked before posting: never twice
 
     def test_off_by_default(self) -> None:
         with mock.patch.object(release_bot, "WATCH", False):
@@ -221,7 +228,7 @@ class WatchTest(unittest.TestCase):
         bot2, _ = self.bot()
         bot2.turn()
         self.assertEqual(len(self.requests), 4)  # the fourth, at the cursor's own time, isn't dropped
-        self.assertEqual(sorted(self.state()["watch"]["seen"]), ["MSG-a", "MSG-b", "MSG-c", "MSG-d"])
+        self.assertEqual(sorted(self.decided()), ["MSG-a", "MSG-b", "MSG-c", "MSG-d"])
 
     def test_a_thread_whose_only_news_is_the_bots_reply_isnt_read_again(self) -> None:
         root = msg(1, "is batch 5 done?", replyCount=1, lastReplyAt=10_002)
@@ -271,7 +278,7 @@ class WatchTest(unittest.TestCase):
         self.channel = [root | {"replyCount": 2, "lastReplyAt": 10_004}, msg(3, "batch 6?")]
         bot2, _ = self.bot()
         bot2.turn()
-        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1", "MSG-2", "MSG-3", "MSG-4"])
+        self.assertEqual(self.decided(), ["MSG-1", "MSG-2", "MSG-3", "MSG-4"])
 
     def test_a_message_left_for_later_is_found_past_the_first_page(self) -> None:
         self.channel = [msg(i, f"note {i}") for i in range(1, 5)]
@@ -281,7 +288,7 @@ class WatchTest(unittest.TestCase):
         self.channel += [msg(i, f"note {i}") for i in range(5, 5 + release_bot.WATCH_PAGE)]  # a page of new ones
         bot2, fake2 = self.bot()
         bot2.turn()
-        self.assertEqual(self.state()["watch"]["seen"][-3:], ["MSG-4", "MSG-5", "MSG-6"])  # MSG-4 first, not lost
+        self.assertEqual(self.decided()[-3:], ["MSG-4", "MSG-5", "MSG-6"])  # MSG-4 first, not lost
         self.assertEqual(len(self.calls(fake2, "listMessages")), 2)  # paged back once
 
     def test_a_reply_after_the_newest_page_waits_with_its_poll_cutoff(self) -> None:
@@ -300,6 +307,24 @@ class WatchTest(unittest.TestCase):
         # Nothing new at the top level since: the clock moves the cutoff, and the reply is found.
         later, _ = self.bot(now_ns=10_060 + release_bot.WATCH_SKEW_NS)
         self.assertIn("MSG-51", [m["id"] for m in later.watch_candidates()])
+
+    def test_a_deferred_reply_is_found_after_its_root_leaves_the_first_page(self) -> None:
+        # An old root, the oldest of the 50 messages on the first page, gets replies; the last one lands
+        # after the page was read, so it's past this look's cutoff.
+        root = msg(-1000, "an old question", replyCount=3, lastReplyAt=10_003)
+        old = [msg(-1000 + i, f"old {i}") for i in range(1, release_bot.WATCH_PAGE)]
+        self.channel = [root, *old]
+        self.threads["MSG--1000"] = [root, *(msg(i, f"reply {i}", reply_to="MSG--1000") for i in (1, 2, 3)),
+                                     msg(5, "a late reply", reply_to="MSG--1000")]
+        bot, _ = self.bot()
+        self.assertEqual([m["id"] for m in bot.watch_candidates()], ["MSG-1", "MSG-2", "MSG-3"])
+        self.assertEqual(self.state()["watch"]["deferred"], ["MSG--1000"])
+        # One new top-level message pushes the root to page two; the first page now reaches past the cursor.
+        self.channel = [root | {"lastReplyAt": 10_005}, *old, msg(10, "a new post")]
+        later, fake = self.bot()
+        queued = [m["id"] for m in later.watch_candidates()]
+        self.assertEqual(queued[-2:], ["MSG-5", "MSG-10"])  # the late reply isn't lost
+        self.assertEqual(self.state()["watch"]["deferred"], [])
 
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):

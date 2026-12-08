@@ -144,7 +144,8 @@ WATCH_PAGE = 50  # top-level messages per page looked at, and their threads with
 WATCH_PAGES = 5  # pages back at most, to reach the cursor when more than a page came since
 # Allowed difference between the bot's clock and the IC's, for the poll's cutoff (watch_candidates).
 WATCH_SKEW_NS = 30 * 10**9
-WATCH_SEEN = 200  # ids kept of the messages already handled
+WATCH_SEEN = 500  # ids kept of the messages already queued
+WATCH_QUEUE = 100  # messages queued at most; the oldest beyond it pass unread
 
 # Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
 # upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
@@ -979,32 +980,32 @@ class Bot:
 
     # ---- watching the channel (RELEASE_BOT_WATCH) --------------------------------------------
     def watch_candidates(self) -> list[dict[str, Any]]:
-        """People's messages in RELEASE_CHANNEL since the watch cursor, oldest first: new top-level ones
-        and new replies in their threads. Mentions of the bot are left to the mentions; the weekly
-        thread to its own step. On the first look the cursor starts now: history isn't read."""
+        """The queue of people's messages in RELEASE_CHANNEL still to decide about, oldest first, after
+        queueing what was posted since the last look: new top-level messages, and new replies in the
+        threads of the messages looked at.
+
+        Each look reads up to one cutoff: the newest page's latest createdAt/lastReplyAt, or the
+        bot's clock before reading less the allowed skew, whichever is later. Anything posted up to
+        it was on the pages read, or in their threads; anything newer waits for the next look.
+        What's found is queued at once, with its id kept, so a message waiting for a later turn
+        can't be lost however the pages move. A new reply in a thread whose root is older than the
+        pages read isn't seen. Mentions of the bot are left to the mentions, the weekly thread to its
+        own step. On the first look the cursor starts now: history isn't read.
+        """
         st = dict(self.state.get("watch") or {})
         asked_at = self.now_ns()  # before the newest page is read: what's older than this is on it
         rows = [r for r in self.call(OPEN_MESSAGING, "listMessages",
                                      f"({candid_text(RELEASE_CHANNEL)}, \"\", {WATCH_PAGE} : nat)", query=True)
                 if isinstance(r, dict)]
         if "since" not in st:
-            latest = max([to_int(r.get("createdAt", 0)) for r in rows] + [self.now_ns()])
-            # Messages at the cursor's own time count as seen: the cursor is inclusive (below).
-            at = [str(r.get("id")) for r in rows if to_int(r.get("createdAt", 0)) == latest]
-            self.state["watch"] = {"since": latest, "seen": at}
+            self.state["watch"] = {"since": asked_at, "known": [], "queue": []}
             self.save_state()
             return []
-        # Inclusive: several messages may share the cursor's time; `seen` tells the handled ones apart.
-        since, seen = to_int(st["since"]), set(st.get("seen") or [])
-        # One cutoff for the whole poll, from the newest page: what's newer (a message posted while
-        # this poll pages back or reads threads) waits for the next poll, so the cursor never moves
-        # past a top-level message this poll couldn't see.
-        # It also moves with the clock (less the allowed skew), so a deferred reply is found even when
-        # nothing new is posted at the top level: any top-level message older than that was on the page.
+        since, known = to_int(st["since"]), set(st.get("known") or [])
+        queue = [m for m in st.get("queue") or [] if isinstance(m, dict)]
         cutoff = max([since, asked_at - WATCH_SKEW_NS]
                      + [max(to_int(r.get("createdAt", 0)), to_int(r.get("lastReplyAt", 0))) for r in rows])
-        # Page back until the cursor is reached: a message left for a later turn must not slip off
-        # the first page because newer ones came (bounded; older ones than that are not read).
+        # Page back until the cursor is reached, when more than a page came since (bounded).
         page = rows
         for _ in range(WATCH_PAGES - 1):
             if len(page) < WATCH_PAGE or min(to_int(r.get("createdAt", 0)) for r in page) < since:
@@ -1014,41 +1015,70 @@ class Bot:
                                          f"({candid_text(RELEASE_CHANNEL)}, {candid_text(str(oldest['id']))}, "
                                          f"{WATCH_PAGE} : nat)", query=True) if isinstance(r, dict)]
             rows = rows + page
-        # Each thread's lastReplyAt when it was last read with nothing left to decide in it: a thread
-        # whose only new reply is the bot's own (or a mention, or an agent's) isn't read again.
-        read = {k: to_int(v) for k, v in (st.get("threads") or {}).items()}
         weekly_roots: set[str] = set()
         if THREAD:
             weekly_roots = {r for r in [*self.state.get("weeklyRoots", []),
                                         (self.state.get("weekly") or {}).get("root")] if r}
 
         def wanted(m: dict[str, Any]) -> bool:
-            return (since <= to_int(m.get("createdAt", 0)) <= cutoff and str(m.get("id")) not in seen
+            return (since <= to_int(m.get("createdAt", 0)) <= cutoff and str(m.get("id")) not in known
                     and m.get("channelId", RELEASE_CHANNEL) == RELEASE_CHANNEL and not m.get("deleted")
                     and is_person(str(m.get("author", ""))) and not mentions_me(m)
                     and not ({str(m.get("id")), str(m.get("replyTo") or "")} & weekly_roots))
 
-        out = [r for r in rows if wanted(r)]
-        now_read = {}
+        found: dict[str, dict[str, Any]] = {str(r.get("id")): r for r in rows if wanted(r)}
+        # Each thread's lastReplyAt (up to the cutoff) once its replies up to it are queued: not read again
+        # until a newer reply, so a thread whose only news is the bot's own reply costs nothing.
+        read = {k: to_int(v) for k, v in (st.get("threads") or {}).items()}
+        now_read: dict[str, int] = {}
+        # Threads with replies newer than a look's cutoff: read again directly at the next looks, even once
+        # their root has left the pages read, until every reply up to the cutoff is queued.
+        deferred = [str(d) for d in st.get("deferred") or []]
+
+        def read_thread(rid: str, upto: int) -> int:
+            """Queue the thread's wanted replies up to `upto`; return its latest reply's createdAt."""
+            latest = 0
+            for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(rid)})", query=True):
+                if isinstance(t, dict) and t.get("replyTo"):
+                    latest = max(latest, to_int(t.get("createdAt", 0)))
+                    if wanted(t) and to_int(t.get("createdAt", 0)) <= upto:
+                        found[str(t.get("id"))] = t
+            return latest
+
+        on_pages = set()
         for r in rows:
             rid, last = str(r.get("id")), min(to_int(r.get("lastReplyAt", 0)), cutoff)
+            on_pages.add(rid)
             if to_int(r.get("replyCount", 0)) == 0 or last < since or rid in weekly_roots:
                 continue
-            if read.get(rid, -1) >= last:
-                now_read[rid] = read[rid]  # nothing new since it was last read
+            if read.get(rid, -1) >= last and rid not in deferred:
+                now_read[rid] = read[rid]
                 continue
-            # Only replies up to the snapshot's lastReplyAt: a newer one waits for the next poll, or it
-            # could move the cursor past a top-level message posted after listMessages answered.
-            new = [t for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(rid)})", query=True)
-                   if isinstance(t, dict) and t.get("replyTo") and wanted(t)
-                   and to_int(t.get("createdAt", 0)) <= last]
-            out += new
-            if not new:
-                now_read[rid] = last  # read, nothing to decide: not again until a new reply
-        if now_read != read:
-            self.state["watch"] = {**st, "threads": now_read}  # only threads still on the page
+            latest = read_thread(rid, last)
+            now_read[rid] = last
+            if latest > last:  # a reply posted after the snapshot: past the cutoff, for a later look
+                deferred = [*[d for d in deferred if d != rid], rid]
+            else:
+                deferred = [d for d in deferred if d != rid]
+        for rid in [d for d in deferred if d not in on_pages]:
+            if read_thread(rid, cutoff) <= cutoff:
+                deferred.remove(rid)  # every reply is now at or before the cutoff: all queued
+        fresh = sorted(found.values(), key=lambda m: to_int(m.get("createdAt", 0)))
+        keep = ("id", "channelId", "author", "text", "replyTo", "createdAt", "replyCount", "reactions", "mentions")
+        queue += [{k: m.get(k) for k in keep} for m in fresh]
+        new_st = {**st, "since": cutoff, "known": [*st.get("known", []), *(str(m.get("id")) for m in fresh)][-WATCH_SEEN:],
+                  "queue": queue[-WATCH_QUEUE:], "threads": now_read, "deferred": deferred[-WATCH_PAGE:]}
+        if new_st != st:
+            self.state["watch"] = new_st
             self.save_state()
-        return sorted(out, key=lambda m: to_int(m.get("createdAt", 0)))
+        return list(new_st["queue"])
+
+    def watch_done(self, m: dict[str, Any]) -> None:
+        """Take a watched message off the queue, before anything is said about it: never twice."""
+        st = dict(self.state.get("watch") or {})
+        st["queue"] = [q for q in st.get("queue") or [] if q.get("id") != m.get("id")]
+        self.state["watch"] = st
+        self.save_state()
 
     def watch_context(self, m: dict[str, Any]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
         """The rest of a watched message's thread, as (who, text): the messages before it, and those after
@@ -1071,14 +1101,6 @@ class Bot:
             row = ("you (Release Agent)" if author == EXPECTED_MEMBER else author, str(t.get("text", "")))
             (before if to_int(t.get("createdAt", 0)) < at else after).append(row)
         return before, after
-
-    def watch_done(self, m: dict[str, Any]) -> None:
-        """Mark a watched message handled, before anything is said about it: never twice."""
-        st = dict(self.state.get("watch") or {})
-        st["since"] = max(to_int(st.get("since", 0)), to_int(m.get("createdAt", 0)))
-        st["seen"] = [*(st.get("seen") or []), str(m.get("id"))][-WATCH_SEEN:]
-        self.state["watch"] = st
-        self.save_state()
 
     def watch_decide(self, m: dict[str, Any], w: dict[str, Any]) -> dict[str, Any]:
         """What the AI makes of a watched message: think.parse_watch's checked decision. Needs

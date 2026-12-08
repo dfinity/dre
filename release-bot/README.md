@@ -88,7 +88,8 @@ With `RELEASE_BOT_WATCH=1` the bot reads every person's message in `#eng-release
 
 - It starts from now: history isn't read. Mentions of the bot are left to the mentions, the weekly thread to its own step; agents, integrations and the bot itself are never watched.
 - At most 3 messages a turn (the rest wait) and 20 an hour (beyond that they pass unread, to keep the AI budget for mentions); the mentions are answered first and share the turn's 5 replies.
-- Each message is marked handled before anything is said about it, so nothing is answered twice; an emoji the bot already put on a message isn't put again (`react` toggles).
+- Each look queues what was posted up to its cutoff (the newest page's latest time, or the clock less 30 s of allowed skew), so a message waiting for a later turn isn't lost however the pages move; a thread with a reply past the cutoff is read again directly until it's queued. A new reply in a thread whose root is older than the pages read (about 50 top-level messages back) isn't seen.
+- Each message is taken off the queue before anything is said about it, so nothing is answered twice; an emoji the bot already put on a message isn't put again (`react` toggles).
 - Without the AI (budget spent, no route), watched messages pass unread, and the channel hears why once a day, as for mentions.
 
 ## Upgrading a subnet outside the rollout (off by default)
