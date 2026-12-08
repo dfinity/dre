@@ -993,6 +993,10 @@ class Bot:
             return []
         # Inclusive: several messages may share the cursor's time; `seen` tells the handled ones apart.
         since, seen = to_int(st["since"]), set(st.get("seen") or [])
+        # One cutoff for the whole poll, from the newest page: what's newer (a message posted while
+        # this poll pages back or reads threads) waits for the next poll, so the cursor never moves
+        # past a top-level message this poll couldn't see.
+        cutoff = max([since] + [max(to_int(r.get("createdAt", 0)), to_int(r.get("lastReplyAt", 0))) for r in rows])
         # Page back until the cursor is reached: a message left for a later turn must not slip off
         # the first page because newer ones came (bounded; older ones than that are not read).
         page = rows
@@ -1013,7 +1017,7 @@ class Bot:
                                         (self.state.get("weekly") or {}).get("root")] if r}
 
         def wanted(m: dict[str, Any]) -> bool:
-            return (to_int(m.get("createdAt", 0)) >= since and str(m.get("id")) not in seen
+            return (since <= to_int(m.get("createdAt", 0)) <= cutoff and str(m.get("id")) not in seen
                     and m.get("channelId", RELEASE_CHANNEL) == RELEASE_CHANNEL and not m.get("deleted")
                     and is_person(str(m.get("author", ""))) and not mentions_me(m)
                     and not ({str(m.get("id")), str(m.get("replyTo") or "")} & weekly_roots))
@@ -1021,7 +1025,7 @@ class Bot:
         out = [r for r in rows if wanted(r)]
         now_read = {}
         for r in rows:
-            rid, last = str(r.get("id")), to_int(r.get("lastReplyAt", 0))
+            rid, last = str(r.get("id")), min(to_int(r.get("lastReplyAt", 0)), cutoff)
             if to_int(r.get("replyCount", 0)) == 0 or last < since or rid in weekly_roots:
                 continue
             if read.get(rid, -1) >= last:

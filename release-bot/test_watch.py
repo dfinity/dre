@@ -284,6 +284,20 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(self.state()["watch"]["seen"][-3:], ["MSG-4", "MSG-5", "MSG-6"])  # MSG-4 first, not lost
         self.assertEqual(len(self.calls(fake2, "listMessages")), 2)  # paged back once
 
+    def test_a_reply_after_the_newest_page_waits_with_its_poll_cutoff(self) -> None:
+        old_root = msg(-100, "an old thread", replyCount=1, lastReplyAt=10_050)
+        self.channel = [old_root] + [msg(i, f"note {i}") for i in range(1, 1 + release_bot.WATCH_PAGE)]
+        # MSG-50 is the newest top-level message the first page sees; a reply in the old thread, newer than it,
+        # arrives while the poll pages back.
+        self.threads["MSG--100"] = [old_root, msg(51, "a later reply", reply_to="MSG--100", createdAt=10_060)]
+        old_root["lastReplyAt"] = 10_060
+        self.script = [decision("ignore") for _ in range(80)]
+        bot, _ = self.bot()
+        found = [m["id"] for m in bot.watch_candidates()]
+        self.assertNotIn("MSG-51", found)  # past the poll's cutoff: the next poll takes it
+        self.assertEqual(found[-1], "MSG-50")
+        self.assertLessEqual(bot.state["watch"].get("threads", {}).get("MSG--100", 0), 10_050)
+
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):
             self.assertEqual(think.parse_watch({"action": "reply", "reply": bad}), {"action": "ignore"}, bad)
