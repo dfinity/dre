@@ -238,9 +238,9 @@ class BotUpgradeTest(unittest.TestCase):
         bot.turn()
         self.assertEqual(self.airflow.runs, {
             f"release-bot__{PAE4O}__MSG-9": {"subnet_id": PAE4O, "git_revision": REV,
-                                                    "start_time": "2026-12-07T10:00:00Z", "simulate": False},
+                                             "start_time": "2026-12-07T10:00:00Z", "simulate": False},
             f"release-bot__{QJ5WI}__MSG-9": {"subnet_id": QJ5WI, "git_revision": REV,
-                                                    "start_time": "2026-12-07T10:00:00Z", "simulate": False}})
+                                             "start_time": "2026-12-07T10:00:00Z", "simulate": False}})
         post = self.posts(fake)[0]
         self.assertIn("Started the upgrade to GuestOS d3a3e2bb now for pae4o (moved up from batch 2, planned for "
                       "Tue 08 Dec 07:00 UTC): ", post)
