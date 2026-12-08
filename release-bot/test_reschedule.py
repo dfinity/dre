@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import io
 import json
@@ -63,6 +64,26 @@ def this_week(name: str = OLD, **over: Any) -> dict[str, Any]:
     return r | over
 
 
+def parse_plan_yaml(text: str) -> dict[str, Any]:
+    """Read back the block YAML plan_text writes (the bot's image has no YAML library; this reads its one shape)."""
+    out: dict[str, Any] = {}
+    day: dict[str, Any] = {}
+    slot: dict[str, Any] = {}
+    for line in text.splitlines():
+        indent, body = len(line) - len(line.lstrip()), line.strip()
+        if indent == 0:
+            day = out.setdefault(json.loads(body[:-1]), {})
+        elif indent == 2:
+            slot = day.setdefault(json.loads(body[:-1]), {"subnets": []})
+        elif body.startswith("batch: "):
+            slot["batch"] = int(body.split(": ", 1)[1])
+        elif body.startswith("- subnet: "):
+            slot["subnets"].append({"subnet": json.loads(body.split(": ", 1)[1])})
+        elif body.startswith("git_revision: "):
+            slot["subnets"][-1]["git_revision"] = json.loads(body.split(": ", 1)[1])
+    return {d: {t: {"batch": v["batch"], "subnets": v["subnets"]} for t, v in slots.items()} for d, slots in out.items()}
+
+
 class WeekTest(unittest.TestCase):
     def test_days_as_the_new_run_will_read_them(self) -> None:
         days = reschedule.week_days(TUE_15)
@@ -101,7 +122,14 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan["Wednesday"]["07:00"]["batch"], 7)
         self.assertEqual(plan["Wednesday"]["07:00"]["subnets"][2], {"subnet": QJ5WI, "git_revision": REV})
         self.assertEqual(plan["Monday next week"]["07:00"], {"batch": 30, "subnets": [{"subnet": NNS, "git_revision": REV}]})
-        self.assertEqual(json.loads(reschedule.plan_text(plan)), plan)  # JSON: the DAG's YAML loader reads it
+        text = reschedule.plan_text(plan)
+        # The DAG renders params as native objects: the plan must not read as a Python literal, or `schedule`
+        # gets a dict instead of YAML text (the first live try failed so).
+        with self.assertRaises((ValueError, SyntaxError)):
+            ast.literal_eval(text)
+        self.assertTrue(text.startswith('"Wednesday":\n  "07:00":\n    batch: 7\n    subnets:\n'
+                                        f'      - subnet: "{PAE4O}"\n        git_revision: "{REV}"\n'))
+        self.assertEqual(parse_plan_yaml(text), plan)
 
     def test_a_batch_left_empty_goes(self) -> None:
         r = this_week()
@@ -256,7 +284,7 @@ class BotRescheduleTest(unittest.TestCase):
                       f"batch 7 on (Wed 09 Dec 07:00 UTC); once Airflow shows it planned right, I stop {OLD}", text)
         conf = self.airflow.runs[NEW]["conf"]
         self.assertEqual((conf["git_revision"], conf["simulate"]), (REV, False))  # the old run's params
-        plan = json.loads(conf["plan"])
+        plan = parse_plan_yaml(conf["plan"])
         self.assertEqual(plan["Wednesday"]["07:00"], {"batch": 7, "subnets": [
             {"subnet": PAE4O, "git_revision": REV}, {"subnet": CSYJ4, "git_revision": REV},
             {"subnet": QJ5WI, "git_revision": REV}]})
@@ -279,7 +307,7 @@ class BotRescheduleTest(unittest.TestCase):
 
     def test_moving_a_subnet_from_a_later_batch(self) -> None:
         self.assertIn("eq6en moved from batch 8 to batch 7", self.ask("eq6en"))
-        plan = json.loads(self.airflow.runs[NEW]["conf"]["plan"])
+        plan = parse_plan_yaml(self.airflow.runs[NEW]["conf"]["plan"])
         self.assertEqual([s["subnet"] for s in plan["Wednesday"]["09:00"]["subnets"]], [SHEFU])
         self.assertEqual(plan["Wednesday"]["09:00"]["subnets"][0]["git_revision"], "a" * 40)
 

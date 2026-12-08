@@ -9,7 +9,9 @@ new run's `schedule` produced exactly that, and only then marks the old run fail
 
 This module only plans and checks, from the rollout dashboard's view of a rollout; it calls nothing.
 The plan follows dre-airflow's format (rollout_planner, week_planner in shared/dfinity/ic_os_rollout.py),
-written as JSON, which the DAG's YAML loader reads as is.
+written as YAML text. Not JSON: the DAG renders its params as native objects
+(render_template_as_native_obj), and a JSON plan reads as a Python dict literal, so `schedule` would get
+a dict instead of the text yaml.safe_load needs. Block-style YAML isn't a Python literal: it stays text.
 """
 
 from __future__ import annotations
@@ -112,7 +114,17 @@ def plan(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]], now: dt.
 
 
 def plan_text(p: dict[str, Any]) -> str:
-    return json.dumps(p, indent=2)
+    """The plan as block-style YAML, every key and value but batch numbers quoted (JSON strings are valid
+    YAML double-quoted scalars). It must never read as a Python literal: see the module's docstring."""
+    q = json.dumps
+    lines = []
+    for day, slots in p.items():
+        lines.append(f"{q(day)}:")
+        for slot, spec in slots.items():
+            lines += [f"  {q(slot)}:", f"    batch: {int(spec['batch'])}", "    subnets:"]
+            for entry in spec["subnets"]:
+                lines += [f"      - subnet: {q(entry['subnet'])}", f"        git_revision: {q(entry['git_revision'])}"]
+    return "\n".join(lines) + "\n"
 
 
 def expected(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]]) -> dict[str, Any]:
