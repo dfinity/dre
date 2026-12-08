@@ -140,7 +140,8 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 WATCH = os.environ.get("RELEASE_BOT_WATCH", "0") == "1"
 WATCH_PER_TURN = 3  # messages decided about in one turn; the rest wait for the next
 WATCH_PER_HOUR = 20  # messages decided about in an hour (AI budget); beyond it they pass unread
-WATCH_PAGE = 50  # the newest top-level messages looked at, and their threads with new replies
+WATCH_PAGE = 50  # top-level messages per page looked at, and their threads with new replies
+WATCH_PAGES = 5  # pages back at most, to reach the cursor when more than a page came since
 WATCH_SEEN = 200  # ids kept of the messages already handled
 
 # Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
@@ -992,6 +993,17 @@ class Bot:
             return []
         # Inclusive: several messages may share the cursor's time; `seen` tells the handled ones apart.
         since, seen = to_int(st["since"]), set(st.get("seen") or [])
+        # Page back until the cursor is reached: a message left for a later turn must not slip off
+        # the first page because newer ones came (bounded; older ones than that are not read).
+        page = rows
+        for _ in range(WATCH_PAGES - 1):
+            if len(page) < WATCH_PAGE or min(to_int(r.get("createdAt", 0)) for r in page) < since:
+                break
+            oldest = min(page, key=lambda r: to_int(r.get("createdAt", 0)))
+            page = [r for r in self.call(OPEN_MESSAGING, "listMessages",
+                                         f"({candid_text(RELEASE_CHANNEL)}, {candid_text(str(oldest['id']))}, "
+                                         f"{WATCH_PAGE} : nat)", query=True) if isinstance(r, dict)]
+            rows = rows + page
         # Each thread's lastReplyAt when it was last read with nothing left to decide in it: a thread
         # whose only new reply is the bot's own (or a mention, or an agent's) isn't read again.
         read = {k: to_int(v) for k, v in (st.get("threads") or {}).items()}

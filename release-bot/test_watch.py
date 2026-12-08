@@ -47,7 +47,7 @@ class WatchTest(unittest.TestCase):
         self.channel: list[dict[str, Any]] = []
         self.threads: dict[str, list[dict[str, Any]]] = {}
         self.answers = loop_answers({"memberId": [EXPECTED_MEMBER], "role": "member"})
-        self.answers[(OPEN_MESSAGING, "listMessages")] = lambda _a: list(self.channel)
+        self.answers[(OPEN_MESSAGING, "listMessages")] = self.list_messages
         self.answers[(OPEN_MESSAGING, "listThread")] = lambda a: list(self.threads.get(a[2:-2], []))
         self.answers[(OPEN_MESSAGING, "postMessage")] = {"ok": True, "id": "MSG-P", "message": ""}
         self.answers[(OPEN_MESSAGING, "react")] = {"ok": True, "message": ""}
@@ -65,6 +65,14 @@ class WatchTest(unittest.TestCase):
 
     def state(self) -> dict[str, Any]:
         return dict(json.loads((self.dir / "state.json").read_text()))
+
+    def list_messages(self, args: str) -> list[dict[str, Any]]:
+        """listMessages(channel, beforeId, limit): the newest `limit` before `beforeId`, oldest first."""
+        before, limit = args.split(", ")[1].strip('"'), int(args.split(", ")[2].split(" ")[0])
+        rows = sorted(self.channel, key=lambda m: m["createdAt"])
+        if before:
+            rows = [m for m in rows if m["createdAt"] < next(r["createdAt"] for r in rows if r["id"] == before)]
+        return rows[-limit:]
 
     def agent_think_chat(self, args: str) -> Any:
         self.requests.append(request_of(args))
@@ -264,6 +272,17 @@ class WatchTest(unittest.TestCase):
         bot2, _ = self.bot()
         bot2.turn()
         self.assertEqual(self.state()["watch"]["seen"], ["MSG-1", "MSG-2", "MSG-3", "MSG-4"])
+
+    def test_a_message_left_for_later_is_found_past_the_first_page(self) -> None:
+        self.channel = [msg(i, f"note {i}") for i in range(1, 5)]
+        self.script = [decision("ignore") for _ in range(60)]
+        bot, _ = self.bot()
+        bot.turn()  # MSG-1..3 decided, MSG-4 left for the next turn
+        self.channel += [msg(i, f"note {i}") for i in range(5, 5 + release_bot.WATCH_PAGE)]  # a page of new ones
+        bot2, fake2 = self.bot()
+        bot2.turn()
+        self.assertEqual(self.state()["watch"]["seen"][-3:], ["MSG-4", "MSG-5", "MSG-6"])  # MSG-4 first, not lost
+        self.assertEqual(len(self.calls(fake2, "listMessages")), 2)  # paged back once
 
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):
