@@ -98,7 +98,7 @@ With `RELEASE_BOT_RESCHEDULE=1` and the Airflow login (the same `release-bot-air
 
 A running Airflow rollout can't have its plan edited: the plan is the run's conf, read once by its `schedule` task. So the bot replaces the run:
 
-1. It writes the plan of what's left (every batch of `rollout_ic_os_to_mainnet_subnets` not started yet, with its number, time and each subnet's revision, as the rollout dashboard shows them) with the change applied, in dre-airflow's plan format (as JSON, which the DAG's YAML loader reads; day names as the new run will resolve them).
+1. It writes the plan of what's left (every batch of `rollout_ic_os_to_mainnet_subnets` not started yet, with its number, time and each subnet's revision, as the rollout dashboard shows them) with the change applied, in dre-airflow's plan format (as block YAML text: not JSON, because the DAG renders its params as native objects and a JSON plan would reach `schedule` as a dict; day names as the new run will resolve them).
 2. It starts a new run (`<old run>_rescheduled_at_<time>`) with that plan and the old run's other params (`git_revision`, `simulate`), and says so in the thread.
 3. At the next turns it checks the new run: once its `schedule` task succeeded and the dashboard shows exactly the batches, times and subnets asked for, and no batch of the old run started meanwhile, it marks the old run failed (the rollout watch doesn't call that trouble); the new run's `wait_for_other_rollouts` then lets it go on, and the bot says it's done. If the plan comes out different, Airflow refuses it, or it isn't out within 20 minutes, the bot marks the new run failed and the old one goes on as it was.
 
