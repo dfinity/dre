@@ -97,8 +97,12 @@ class ParseUpgradeTest(unittest.TestCase):
                                "start": "2026-12-08T07:00:00+00:00"})
         self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": "soon"}),
                          {"action": "upgrade_subnets", "subnets": [PAE4O], "start": think.INVALID_START})
-        self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": " "}),
-                         {"action": "upgrade_subnets", "subnets": [PAE4O]})
+        for blank in (" ", None):
+            self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": blank}),
+                             {"action": "upgrade_subnets", "subnets": [PAE4O]})
+        for odd in (1796721248, ["2026-12-08T07:00:00Z"], True):
+            self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": odd})["start"],
+                             think.INVALID_START)
         self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": ["qj5wi"],
                                              "start": "2026-12-08T09:00:00+02:00"})["start"], "2026-12-08T07:00:00+00:00")
 
@@ -212,7 +216,9 @@ class BotUpgradeTest(unittest.TestCase):
     def test_check_this_under_a_long_message_checks_its_prs_uncut(self) -> None:
         (self.dir / "state.json").write_text(json.dumps({"weekly": {"week": "2026-12-03", "rc": "rc--2026-12-03_11-52"}}))
         long = "x" * 500 + " is https://github.com/dfinity/ic/pull/7123 in this week's release?"
-        self.thread = [{"id": "MSG-1", "author": STEFAN, "createdAt": 1_000, "replyTo": "", "text": long}]
+        self.thread = [{"id": "MSG-0", "author": STEFAN, "createdAt": 500, "replyTo": "",
+                        "text": "older: #1001 #1002 #1003"},
+                       {"id": "MSG-1", "author": STEFAN, "createdAt": 1_000, "replyTo": "MSG-0", "text": long}]
         self.answers[(OPEN_MESSAGING, "listMentions")] = [
             person_mention(9, author=OPERATOR, replyTo="MSG-1", createdAt=2_000, text="check this")]
         self.ai = ai({"action": "check_prs"})
@@ -221,7 +227,9 @@ class BotUpgradeTest(unittest.TestCase):
         bot, fake = self.bot()
         bot.github = gh
         bot.turn()
-        self.assertIn("#7123 (a fix) is still open, so it isn't in rc--2026-12-03_11-52", self.posts(fake)[0])
+        post = self.posts(fake)[0]
+        self.assertIn("#7123 (a fix) is still open, so it isn't in rc--2026-12-03_11-52", post)
+        self.assertNotIn("#1001", post)  # the latest message naming PRs, not the thread's oldest
 
     def test_a_top_level_mention_reads_no_thread(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = [person_mention(9, author=OPERATOR, text="status?")]
@@ -285,6 +293,14 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("pae4o (moved up from batch 2, planned for Tue 08 Dec 07:00 UTC, GuestOS aaaaaaaa as its plan says)", text)
         self.assertEqual({c["subnet_id"]: c["git_revision"] for c in self.airflow.runs.values()},
                          {PAE4O: "a" * 40, QJ5WI: REV})
+
+    def test_standing_instructions_see_each_subnets_own_revision(self) -> None:
+        self.rollouts[0]["batches"]["2"]["subnets"][0]["git_revision"] = "a" * 40
+        (self.dir / "state.json").write_text(json.dumps({"rules": ["only d3a3e2bb outside the plan"]}))
+        self.ai = ai({"allow": False, "why": "pae4o would get another version."})
+        self.assertIn("don't allow that now", self.ask("pae4o", "qj5wi"))
+        self.assertIn("upgrade subnets pae4o to GuestOS aaaaaaaa, qj5wi to GuestOS d3a3e2bb from", self.thoughts[0])
+        self.assertEqual(self.airflow.runs, {})
 
     def test_the_same_message_is_the_same_run_whatever_the_rollout(self) -> None:
         self.assertIn("Started the upgrade", self.ask("qj5wi"))

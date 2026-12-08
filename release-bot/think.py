@@ -280,8 +280,8 @@ def parse_choice(data: Any) -> dict[str, Any]:
             return {"action": "none", "reply": ""}
         out["subnets"] = list(dict.fromkeys(names))
         raw_start = data.get("start")
-        if isinstance(raw_start, str) and raw_start.strip():
-            start = parse_start(raw_start)
+        if raw_start is not None and not (isinstance(raw_start, str) and not raw_start.strip()):
+            start = parse_start(raw_start)  # None for anything but a readable time, a number included
             # A time given but unreadable is not "now": the bot asks again instead.
             out["start"] = start.isoformat() if start is not None else INVALID_START
     if action == "none" or data.get("reply"):

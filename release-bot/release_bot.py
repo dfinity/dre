@@ -1585,8 +1585,11 @@ class Bot:
             if not rc:
                 return "There's no release candidate for this week yet, so I can't check PRs against it."
             text = str(m.get("text", ""))
-            if not weekly.pr_numbers(text):  # "check this" under a PR link: the PRs are earlier in the thread
-                text = "\n".join([t for _, t in self.earlier_in_thread(m)] + [text])  # whole messages, not cut
+            if not weekly.pr_numbers(text):
+                # "check this" under a PR link: the latest earlier message (of those the AI saw) that
+                # names PRs, whole, not the AI's cut.
+                earlier = [t for _, t in self.earlier_in_thread(m)][-think.MAX_THREAD_MESSAGES:]
+                text = next((t for t in reversed(earlier) if weekly.pr_numbers(t)), text)
             return weekly.answer_text(text, rc, self.github)
         if action == "upgrade_subnets":
             return self.upgrade_subnets(choice, str(m.get("id", "")), w)
@@ -1679,9 +1682,8 @@ class Bot:
         if len(started.get(day, [])) + len(todo) > MAX_UPGRADES_PER_DAY:
             return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
                     f"{by_hand}")
-        names = ", ".join(sid[:5] for sid, _, _ in todo)
-        allowed, why = self.rules_allow(f"upgrade subnets {names} to GuestOS {rev[:8]} from {rollouts.short(start)}",
-                                        w, {})
+        names = ", ".join(f"{sid[:5]} to GuestOS {sub_rev[:8]}" for sid, sub_rev, _ in todo)
+        allowed, why = self.rules_allow(f"upgrade subnets {names} from {rollouts.short(start)}", w, {})
         if not allowed:
             return f"DRE's standing instructions don't allow that now: {why}"
         try:
