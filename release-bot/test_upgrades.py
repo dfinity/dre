@@ -32,7 +32,9 @@ OPERATOR = "M-8000342"
 STEFAN = "M-8000777"
 PAE4O = "pae4o-o6dxf-xki7q-ezclx-znyd6-fnk6w-vkv5z-5lfwh-xym2i-otrrw-fqe"
 QJ5WI = "qj5wi-pyua5-sua37-74fbc-yr3we-tgfdp-evua6-7e5ky-sv6r5-ofbti-oae"
-MAINNET = [IO67A, NNS, SHEFU, PAE4O, QJ5WI]
+UZR34 = "uzr34-akd3s-xrdag-3ql62-ocgoh-ld2ao-tamcv-54e7j-krwgb-2gm4z-oqe"
+PZP6E = "pzp6e-ekpqk-3c5x7-2h6so-njoeq-mt45d-h3h6c-q3mxf-vpeq5-fk5o7-yae"
+MAINNET = [IO67A, NNS, SHEFU, PAE4O, QJ5WI, UZR34, PZP6E]
 
 
 def this_week() -> dict[str, Any]:
@@ -370,6 +372,12 @@ class BotUpgradeTest(unittest.TestCase):
         text = self.ask("io67a", "tdb26", "zzzzz")
         self.assertEqual(text, "io67a is already upgraded (batch 1). I don't upgrade the NNS subnet outside the rollout; "
                                "DRE does that. I can't find a subnet zzzzz on IC mainnet.")
+        self.assertEqual(self.airflow.runs, {})
+
+    def test_the_signing_subnet_and_its_backup_are_left_to_the_rollout(self) -> None:
+        text = self.ask("uzr34", "pzp6e")
+        self.assertIn("I don't upgrade the signing subnet uzr34 outside the rollout", text)
+        self.assertIn("I don't upgrade pzp6e, the signing subnet's backup, outside the rollout", text)
         self.assertEqual(self.airflow.runs, {})
 
     def test_an_ambiguous_prefix_asks_for_more(self) -> None:

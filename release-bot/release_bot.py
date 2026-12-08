@@ -143,8 +143,19 @@ MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all req
 UPGRADE_AHEAD_MAX = dt.timedelta(hours=10)
 # A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
 BATCH_SOON = dt.timedelta(minutes=30)
-# The NNS subnet is upgraded last and with care: the bot never starts it on its own.
+# Subnets the bot never upgrades outside the rollout, and why: the NNS subnet goes last and with
+# care; the signing subnet and its backup are kept at least a day apart by the rollout's own
+# precondition (WaitForPreconditions in dre-airflow, REL-2675), which the one-subnet DAG lacks.
 NNS_SUBNET = "tdb26-jop6k-aogll-7ltgs-eruif-6kk7m-qpktf-gdiqx-mxtrf-vb5e6-eqe"
+LEFT_TO_THE_ROLLOUT = {
+    NNS_SUBNET: "I don't upgrade the NNS subnet outside the rollout; DRE does that.",
+    "uzr34-akd3s-xrdag-3ql62-ocgoh-ld2ao-tamcv-54e7j-krwgb-2gm4z-oqe":
+        "I don't upgrade the signing subnet uzr34 outside the rollout: it and its backup pzp6e must be a day apart, "
+        "which only the rollout checks.",
+    "pzp6e-ekpqk-3c5x7-2h6so-njoeq-mt45d-h3h6c-q3mxf-vpeq5-fk5o7-yae":
+        "I don't upgrade pzp6e, the signing subnet's backup, outside the rollout: it and uzr34 must be a day apart, "
+        "which only the rollout checks.",
+}
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -1677,8 +1688,8 @@ class Bot:
                                 else f"I can't find a subnet {name} on IC mainnet.")
                     continue
                 sid, sub_rev, where = ids[0], rev, "not in the rollout plan"
-            if sid == NNS_SUBNET:
-                said.append("I don't upgrade the NNS subnet outside the rollout; DRE does that.")
+            if sid in LEFT_TO_THE_ROLLOUT:
+                said.append(LEFT_TO_THE_ROLLOUT[sid])
                 continue
             todo.append((sid, sub_rev, where))
         if not todo:
