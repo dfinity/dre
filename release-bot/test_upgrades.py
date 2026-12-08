@@ -60,9 +60,11 @@ class FakeAirflow:
         assert m, path
         dag_id = m.group(1)
         if m.group(2) and req.get_method() == "GET":  # every run here is still queued
-            assert m.group(3) == "?state=queued&state=running&limit=100", path
-            return io.BytesIO(json.dumps({"dag_runs": [{"dag_run_id": k, "conf": v} for k, v in self.runs.items()],
-                                          "total_entries": len(self.runs)}).encode())
+            q = urllib.parse.parse_qs(m.group(3)[1:])
+            assert q["state"] == ["queued", "running"], path
+            limit, offset = int(q["limit"][0]), int(q["offset"][0])
+            rows = [{"dag_run_id": k, "conf": v} for k, v in self.runs.items()]
+            return io.BytesIO(json.dumps({"dag_runs": rows[offset:offset + limit], "total_entries": len(rows)}).encode())
         if m.group(2):
             if self.post_status != 200:
                 raise urllib.error.HTTPError(req.full_url, self.post_status, "nope", {}, None)  # type: ignore[arg-type]
@@ -124,6 +126,15 @@ class AirflowTriggerTest(unittest.TestCase):
         self.assertFalse(af.trigger("r1", {"subnet_id": QJ5WI}))  # 409: it exists already
         self.assertEqual(fake.runs, {"r1": {"subnet_id": QJ5WI}})
         self.assertIn(("POST", f"/api/v1/dags/{airflow.DEPLOY_DAG}/dagRuns"), fake.calls)
+
+    def test_unfinished_runs_are_read_page_by_page(self) -> None:
+        fake = FakeAirflow()
+        fake.runs = {f"r{i}": {"subnet_id": f"s{i}"} for i in range(5)}
+        af = airflow.Airflow("bot", "s3cret", open_=fake)
+        self.assertEqual([r["dag_run_id"] for r in af.unfinished_runs(page=2)], [f"r{i}" for i in range(5)])
+        self.assertEqual(len([c for c in fake.calls if "dagRuns" in c[1]]), 3)
+        with self.assertRaises(airflow.AirflowError):
+            af.unfinished_runs(page=2, max_pages=2)
 
     def test_a_refusal_names_the_call(self) -> None:
         with self.assertRaises(airflow.AirflowError) as ctx:

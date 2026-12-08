@@ -149,11 +149,19 @@ class Airflow:
         out = self.api("PATCH", f"/dags/{dag_id}?update_mask=is_paused", {"is_paused": True})
         return out.get("is_paused") is True
 
-    def unfinished_runs(self, dag_id: str = DEPLOY_DAG) -> list[dict[str, Any]]:
-        """The runs of `dag_id` queued or running, each with its run id and conf."""
-        out = self.api("GET", f"/dags/{dag_id}/dagRuns?state=queued&state=running&limit=100")
-        runs = out.get("dag_runs")
-        return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+    def unfinished_runs(self, dag_id: str = DEPLOY_DAG, page: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
+        """The runs of `dag_id` queued or running, each with its run id and conf: every page of them.
+        More than `max_pages` pages is an error, not a partial answer."""
+        out: list[dict[str, Any]] = []
+        for n in range(max_pages):
+            got = self.api("GET", f"/dags/{dag_id}/dagRuns?state=queued&state=running&limit={page}&offset={n * page}")
+            runs = got.get("dag_runs")
+            rows = [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+            out.extend(rows)
+            total = got.get("total_entries")
+            if len(rows) < page or (isinstance(total, int) and len(out) >= total):
+                return out
+        raise AirflowError(f"Airflow GET /api/v1/dags/{dag_id}/dagRuns: more than {max_pages * page} unfinished runs")
 
     def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = DEPLOY_DAG) -> bool:
         """Start a run of `dag_id` named `run_id` with `conf` as its params. True when it started now,
