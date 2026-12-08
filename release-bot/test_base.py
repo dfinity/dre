@@ -267,6 +267,13 @@ class ThinkTest(unittest.TestCase):
         long = think.parse_instruction(json.dumps({"action": "none", "reply": "x" * 900}))
         self.assertEqual(len(long["reply"]), think.MAX_REPLY_CHARS)
 
+    def test_the_decision_prompt_stops_only_on_a_rule_about_the_step(self) -> None:
+        prompt = " ".join(think.decision_prompt("upgrade subnets qj5wi", "Facts.", ["post updates in #eng-release"]).split())
+        self.assertIn("The step itself is already allowed", prompt)
+        self.assertIn("Say no (allow false) only if an instruction forbids this step, or makes it wait for something", prompt)
+        self.assertIn("An instruction about something else says nothing about this step: then the answer is yes.", prompt)
+        self.assertIn("1. post updates in #eng-release", prompt)
+
     def test_parse_decision_defaults_to_no(self) -> None:
         self.assertEqual(think.parse_decision('{"allow": true, "why": "fine"}'), (True, "fine"))
         self.assertFalse(think.parse_decision('{"allow": "yes"}')[0])

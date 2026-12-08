@@ -330,7 +330,7 @@ class BotUpgradeTest(unittest.TestCase):
         (self.dir / "state.json").write_text(json.dumps({"rules": ["only d3a3e2bb outside the plan"]}))
         self.ai = ai({"allow": False, "why": "pae4o would get another version."})
         self.assertIn("don't allow that now", self.ask("pae4o", "qj5wi"))
-        self.assertIn("upgrade subnets pae4o to GuestOS aaaaaaaa, qj5wi to GuestOS d3a3e2bb from", self.thoughts[0])
+        self.assertIn("upgrade subnets pae4o to GuestOS aaaaaaaa, qj5wi to GuestOS d3a3e2bb now", self.thoughts[0])
         self.assertEqual(self.airflow.runs, {})
 
     def test_the_same_message_is_the_same_run_whatever_the_rollout(self) -> None:
@@ -459,7 +459,8 @@ class BotUpgradeTest(unittest.TestCase):
         self.ai = ai({"allow": False, "why": "DRE said no upgrades outside the plan this week."})
         self.assertEqual(self.ask("qj5wi"), "DRE's standing instructions don't allow that now: "
                                             "DRE said no upgrades outside the plan this week.")
-        self.assertIn("upgrade subnets qj5wi to GuestOS d3a3e2bb from Mon 07 Dec 10:00 UTC", self.thoughts[0])
+        self.assertIn("upgrade subnets qj5wi to GuestOS d3a3e2bb now, outside the rollout's batches, as an operator "
+                      "asked in #eng-release", self.thoughts[0])
         self.assertEqual(self.airflow.runs, {})
 
 

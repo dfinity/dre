@@ -194,8 +194,11 @@ def blocks_text(blocks: list[dict[str, Any]]) -> str:
 
 def decision_prompt(step: str, facts: str, rules: list[str]) -> str:
     return f"""You are the Release Agent for DFINITY's weekly IC OS release.
-You are about to do this automatically: {step}.
-DRE gave you standing instructions. Decide whether they allow the step now.
+You are about to do this: {step}.
+The step itself is already allowed: it's part of your job. DRE's standing instructions can only stop
+it. Say no (allow false) only if an instruction forbids this step, or makes it wait for something the
+facts don't show has happened yet. An instruction about something else says nothing about this step:
+then the answer is yes. If an instruction is about this step but it's unclear whether it's met, say no.
 Answer with only a JSON object, no other text:
 {{"allow": true or false, "why": "<one short sentence>"}}
 

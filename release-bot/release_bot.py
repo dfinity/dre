@@ -1698,7 +1698,8 @@ class Bot:
         # was saved, then the same message again) is counted once.
         started = {d: list(ids) for d, ids in (self.state.get("upgrades") or {}).items() if isinstance(ids, list)}
         names = ", ".join(f"{sid[:5]} to GuestOS {sub_rev[:8]}" for sid, sub_rev, _ in todo)
-        allowed, why = self.rules_allow(f"upgrade subnets {names} from {rollouts.short(start)}", w, {})
+        allowed, why = self.rules_allow(f"upgrade subnets {names} now, outside the rollout's batches, as an "
+                                        "operator asked in #eng-release", w, {})
         if not allowed:
             return f"DRE's standing instructions don't allow that now: {why}"
         try:
