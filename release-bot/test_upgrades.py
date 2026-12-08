@@ -312,6 +312,13 @@ class BotUpgradeTest(unittest.TestCase):
         self.ask("qj5wi")
         self.assertEqual(list(self.airflow.runs), [f"release-bot__{QJ5WI}__MSG-9"])
 
+    def test_a_rollout_without_its_plan_yet_waits(self) -> None:
+        preparing = this_week()
+        preparing["state"], preparing["batches"] = "preparing", {}
+        self.rollouts = [preparing]
+        self.assertIn("The rollout is still being prepared and its plan isn't out yet", self.ask("pae4o"))
+        self.assertEqual(self.airflow.runs, {})
+
     def test_a_simulated_rollout_is_never_the_version(self) -> None:
         simulated = this_week()
         simulated["conf"]["simulate"] = True

@@ -1624,6 +1624,9 @@ class Bot:
         if r is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
             return (f"There's no rollout in progress (simulated ones don't count), so there's no GuestOS version "
                     f"to upgrade to. {by_hand}")
+        if not rollouts.batches(r) or r.get("state") == "preparing":
+            # Without its plan, every subnet would look "not in the plan" and skip the batch checks.
+            return "The rollout is still being prepared and its plan isn't out yet, so I can't place subnets in it. Please ask again shortly."
         start = now
         if choice.get("start") == think.INVALID_START:
             return "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC."
