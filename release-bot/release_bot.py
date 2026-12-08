@@ -142,6 +142,8 @@ WATCH_PER_TURN = 3  # messages decided about in one turn; the rest wait for the 
 WATCH_PER_HOUR = 20  # messages decided about in an hour (AI budget); beyond it they pass unread
 WATCH_PAGE = 50  # top-level messages per page looked at, and their threads with new replies
 WATCH_PAGES = 5  # pages back at most, to reach the cursor when more than a page came since
+# Allowed difference between the bot's clock and the IC's, for the poll's cutoff (watch_candidates).
+WATCH_SKEW_NS = 30 * 10**9
 WATCH_SEEN = 200  # ids kept of the messages already handled
 
 # Upgrade subnets outside the rollout's batches when an operator asks (dfinity/dre release-bot
@@ -981,6 +983,7 @@ class Bot:
         and new replies in their threads. Mentions of the bot are left to the mentions; the weekly
         thread to its own step. On the first look the cursor starts now: history isn't read."""
         st = dict(self.state.get("watch") or {})
+        asked_at = self.now_ns()  # before the newest page is read: what's older than this is on it
         rows = [r for r in self.call(OPEN_MESSAGING, "listMessages",
                                      f"({candid_text(RELEASE_CHANNEL)}, \"\", {WATCH_PAGE} : nat)", query=True)
                 if isinstance(r, dict)]
@@ -996,7 +999,10 @@ class Bot:
         # One cutoff for the whole poll, from the newest page: what's newer (a message posted while
         # this poll pages back or reads threads) waits for the next poll, so the cursor never moves
         # past a top-level message this poll couldn't see.
-        cutoff = max([since] + [max(to_int(r.get("createdAt", 0)), to_int(r.get("lastReplyAt", 0))) for r in rows])
+        # It also moves with the clock (less the allowed skew), so a deferred reply is found even when
+        # nothing new is posted at the top level: any top-level message older than that was on the page.
+        cutoff = max([since, asked_at - WATCH_SKEW_NS]
+                     + [max(to_int(r.get("createdAt", 0)), to_int(r.get("lastReplyAt", 0))) for r in rows])
         # Page back until the cursor is reached: a message left for a later turn must not slip off
         # the first page because newer ones came (bounded; older ones than that are not read).
         page = rows

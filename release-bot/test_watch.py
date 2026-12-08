@@ -78,9 +78,9 @@ class WatchTest(unittest.TestCase):
         self.requests.append(request_of(args))
         return self.script.pop(0)
 
-    def bot(self) -> tuple[Bot, FakeCanisters]:
+    def bot(self, now_ns: int = 10_000) -> tuple[Bot, FakeCanisters]:
         fake = FakeCanisters(self.answers)
-        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: 10_000, log=lambda _m: None,
+        bot = Bot(call=fake, sleep=lambda _s: None, now_ns=lambda: now_ns, log=lambda _m: None,
                   state_file=self.dir / "state.json", github=gh_for(run()), now=lambda: NOW)
         bot.load_state()
         return bot, fake
@@ -297,6 +297,9 @@ class WatchTest(unittest.TestCase):
         self.assertNotIn("MSG-51", found)  # past the poll's cutoff: the next poll takes it
         self.assertEqual(found[-1], "MSG-50")
         self.assertLessEqual(bot.state["watch"].get("threads", {}).get("MSG--100", 0), 10_050)
+        # Nothing new at the top level since: the clock moves the cutoff, and the reply is found.
+        later, _ = self.bot(now_ns=10_060 + release_bot.WATCH_SKEW_NS)
+        self.assertIn("MSG-51", [m["id"] for m in later.watch_candidates()])
 
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):
