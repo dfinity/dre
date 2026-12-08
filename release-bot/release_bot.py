@@ -1015,8 +1015,11 @@ class Bot:
             if read.get(rid, -1) >= last:
                 now_read[rid] = read[rid]  # nothing new since it was last read
                 continue
+            # Only replies up to the snapshot's lastReplyAt: a newer one waits for the next poll, or it
+            # could move the cursor past a top-level message posted after listMessages answered.
             new = [t for t in self.call(OPEN_MESSAGING, "listThread", f"({candid_text(rid)})", query=True)
-                   if isinstance(t, dict) and t.get("replyTo") and wanted(t)]
+                   if isinstance(t, dict) and t.get("replyTo") and wanted(t)
+                   and to_int(t.get("createdAt", 0)) <= last]
             out += new
             if not new:
                 now_read[rid] = last  # read, nothing to decide: not again until a new reply

@@ -251,6 +251,20 @@ class WatchTest(unittest.TestCase):
         self.assertIn("Channel: skipped this turn", note)
         self.assertNotIn("reacted", note)
 
+    def test_a_reply_newer_than_the_snapshot_waits_for_the_next_poll(self) -> None:
+        root = msg(1, "is batch 5 done?", replyCount=1, lastReplyAt=10_002)
+        self.channel = [root]
+        # A top-level message (MSG-3) lands after listMessages answered, then a reply (MSG-4).
+        self.threads["MSG-1"] = [root, msg(2, "I think so", reply_to="MSG-1"), msg(4, "confirmed", reply_to="MSG-1")]
+        self.script = [decision("ignore") for _ in range(4)]
+        bot, _ = self.bot()
+        bot.turn()
+        self.assertEqual(self.state()["watch"]["since"], 10_002)  # not past MSG-3
+        self.channel = [root | {"replyCount": 2, "lastReplyAt": 10_004}, msg(3, "batch 6?")]
+        bot2, _ = self.bot()
+        bot2.turn()
+        self.assertEqual(self.state()["watch"]["seen"], ["MSG-1", "MSG-2", "MSG-3", "MSG-4"])
+
     def test_parse_watch(self) -> None:
         for bad in (None, ["x"], {"a": 1}, 3):
             self.assertEqual(think.parse_watch({"action": "reply", "reply": bad}), {"action": "ignore"}, bad)
