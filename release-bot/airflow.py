@@ -89,10 +89,13 @@ class Airflow:
         self.open = open_ or urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)).open
         self.logged_in = False
 
-    def call(self, method: str, path: str, body: bytes | None = None, content_type: str = "") -> tuple[int, bytes]:
+    def call(self, method: str, path: str, body: bytes | None = None, content_type: str = "",
+             referer: str = "") -> tuple[int, bytes]:
         headers = {"User-Agent": "dfinity-dre-release-bot", "Accept": "application/json, text/html"}
         if content_type:
             headers["Content-Type"] = content_type
+        if referer:
+            headers["Referer"] = referer
         req = urllib.request.Request(self.base + path, data=body, method=method, headers=headers)
         try:
             with self.open(req, timeout=30) as resp:
@@ -110,7 +113,9 @@ class Airflow:
             raise AirflowError(f"Airflow login page: HTTP {status}" if status != 200 else "Airflow login page: no CSRF token")
         form = urllib.parse.urlencode({"csrf_token": m.group(1) or m.group(2), "username": self.user,
                                        "password": self.password}).encode()
-        status, _ = self.call("POST", "/login/", form, "application/x-www-form-urlencoded")
+        # Over HTTPS, the login form's CSRF check needs a Referer from the same site (Flask-WTF's
+        # strict mode): without one, the login is refused with HTTP 400. The rollout dashboard sends it too.
+        status, _ = self.call("POST", "/login/", form, "application/x-www-form-urlencoded", referer=self.base + "/login/")
         if status >= 400:
             raise AirflowError(f"Airflow login: HTTP {status}")
         self.logged_in = True
