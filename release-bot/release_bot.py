@@ -138,7 +138,9 @@ PAUSE = os.environ.get("RELEASE_BOT_PAUSE", "0") == "1"
 # upgrade_subnets): with the same Airflow login, a run of the one-subnet DAG each.
 UPGRADES = os.environ.get("RELEASE_BOT_UPGRADES", "0") == "1"
 MAX_UPGRADES_PER_DAY = 6  # one-subnet runs the bot starts in a UTC day, all requests together
-UPGRADE_AHEAD_MAX = dt.timedelta(days=7)  # how far ahead a start may be asked for
+# How far ahead a start may be asked for: the one-subnet DAG's runs time out after 12 hours
+# (dagrun_timeout in dre-airflow), waiting for their start time included.
+UPGRADE_AHEAD_MAX = dt.timedelta(hours=10)
 # A subnet whose batch starts this soon after the asked start is left to the batch: no race of two proposals.
 BATCH_SOON = dt.timedelta(minutes=30)
 # The NNS subnet is upgraded last and with care: the bot never starts it on its own.
@@ -1582,7 +1584,10 @@ class Bot:
         if action == "check_prs":
             if not rc:
                 return "There's no release candidate for this week yet, so I can't check PRs against it."
-            return weekly.answer_text(str(m.get("text", "")), rc, self.github)
+            text = str(m.get("text", ""))
+            if not weekly.pr_numbers(text):  # "check this" under a PR link: the PRs are earlier in the thread
+                text = think.with_thread(text, self.earlier_in_thread(m))
+            return weekly.answer_text(text, rc, self.github)
         if action == "upgrade_subnets":
             return self.upgrade_subnets(choice, str(m.get("id", "")), w)
         return choice.get("reply") or ("I'm not sure what you'd like me to do. I can report status, add or "
@@ -1614,12 +1619,16 @@ class Bot:
         r = rollouts.active(data, now)
         rev = str(((r or {}).get("conf") or {}).get("git_revision", ""))
         if r is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
-            return f"There's no rollout in progress, so there's no GuestOS version to upgrade to. {by_hand}"
+            return (f"There's no rollout in progress (simulated ones don't count), so there's no GuestOS version "
+                    f"to upgrade to. {by_hand}")
         start = now
+        if choice.get("start") == think.INVALID_START:
+            return "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC."
         if choice.get("start"):
             asked = dt.datetime.fromisoformat(choice["start"])
             if asked - now > UPGRADE_AHEAD_MAX:
-                return "I start upgrades at most 7 days ahead; please ask closer to the time."
+                return ("I start upgrades at most 10 hours ahead (Airflow's run would time out waiting longer); "
+                        "please ask closer to the time.")
             start = max(asked, now)
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
         todo: list[tuple[str, str]] = []  # (subnet id, where it stands in the plan)
@@ -1661,8 +1670,10 @@ class Bot:
         if not todo:
             return " ".join(said)
         day = now.date().isoformat()
-        started = dict(self.state.get("upgrades") or {})
-        if to_int(started.get(day, 0)) + len(todo) > MAX_UPGRADES_PER_DAY:
+        # The runs started each day, by run id: a run Airflow already has (a crash before the state
+        # was saved, then the same message again) is counted once.
+        started = {d: list(ids) for d, ids in (self.state.get("upgrades") or {}).items() if isinstance(ids, list)}
+        if len(started.get(day, [])) + len(todo) > MAX_UPGRADES_PER_DAY:
             return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
                     f"{by_hand}")
         names = ", ".join(sid[:5] for sid, _ in todo)
@@ -1683,16 +1694,16 @@ class Bot:
         when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
         ok: list[str] = []
         for sid, where in todo:
-            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid[:5]}__{rev[:8]}__{mid}")[:250]
+            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid}__{rev[:8]}__{mid}")[:250]
             conf = {"subnet_id": sid, "git_revision": rev, "start_time": when, "simulate": False}
             try:
-                fresh = af.trigger(run_id, conf)
+                af.trigger(run_id, conf)  # False: it exists already, from this same message
             except airflow.AirflowError as exc:
                 self.log(f"Upgrade of {sid[:5]} not started: {exc}")
                 said.append(f"Starting {sid[:5]} failed ({exc}). {by_hand}")
                 continue
-            if fresh:
-                started[day] = to_int(started.get(day, 0)) + 1
+            if run_id not in started.get(day, []):
+                started.setdefault(day, []).append(run_id)
             ok.append(f"{sid[:5]} ({where}): {airflow.run_page(airflow.DEPLOY_DAG, run_id)}")
         self.state["upgrades"] = {d: n for d, n in started.items() if d >= (now.date() - dt.timedelta(days=7)).isoformat()}
         if ok:

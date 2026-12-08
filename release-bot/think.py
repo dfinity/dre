@@ -42,6 +42,7 @@ MAX_RULES = 10
 MAX_RULE_CHARS = 200
 MAX_REPLY_CHARS = 700
 MAX_UPGRADE_SUBNETS = 3  # subnets one message may ask to upgrade
+INVALID_START = "invalid"  # upgrade_subnets' start when the AI gave one that isn't a time
 SUBNET_ARG_RE = re.compile(r"^[a-z0-9]{5}(-[a-z0-9]{5}){0,9}(-[a-z0-9]{3})?\Z")
 # Earlier messages of the thread given to the AI with a mention in it: how many, how long each.
 MAX_THREAD_MESSAGES = 8
@@ -278,9 +279,11 @@ def parse_choice(data: Any) -> dict[str, Any]:
         if not names or len(names) > MAX_UPGRADE_SUBNETS or not all(SUBNET_ARG_RE.match(n) for n in names):
             return {"action": "none", "reply": ""}
         out["subnets"] = list(dict.fromkeys(names))
-        start = parse_start(data.get("start"))
-        if start is not None:
-            out["start"] = start.isoformat()
+        raw_start = data.get("start")
+        if isinstance(raw_start, str) and raw_start.strip():
+            start = parse_start(raw_start)
+            # A time given but unreadable is not "now": the bot asks again instead.
+            out["start"] = start.isoformat() if start is not None else INVALID_START
     if action == "none" or data.get("reply"):
         out["reply"] = clean(str(data.get("reply", "")), MAX_REPLY_CHARS)
     return out

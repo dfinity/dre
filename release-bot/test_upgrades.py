@@ -96,6 +96,8 @@ class ParseUpgradeTest(unittest.TestCase):
         self.assertEqual(got, {"action": "upgrade_subnets", "subnets": ["pae4o", "qj5wi"],
                                "start": "2026-12-08T07:00:00+00:00"})
         self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": "soon"}),
+                         {"action": "upgrade_subnets", "subnets": [PAE4O], "start": think.INVALID_START})
+        self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": " "}),
                          {"action": "upgrade_subnets", "subnets": [PAE4O]})
         self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": ["qj5wi"],
                                              "start": "2026-12-08T09:00:00+02:00"})["start"], "2026-12-08T07:00:00+00:00")
@@ -221,9 +223,9 @@ class BotUpgradeTest(unittest.TestCase):
         bot, fake = self.bot()
         bot.turn()
         self.assertEqual(self.airflow.runs, {
-            "release-bot__pae4o__d3a3e2bb__MSG-9": {"subnet_id": PAE4O, "git_revision": REV,
+            f"release-bot__{PAE4O}__d3a3e2bb__MSG-9": {"subnet_id": PAE4O, "git_revision": REV,
                                                     "start_time": "2026-12-07T10:00:00Z", "simulate": False},
-            "release-bot__qj5wi__d3a3e2bb__MSG-9": {"subnet_id": QJ5WI, "git_revision": REV,
+            f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9": {"subnet_id": QJ5WI, "git_revision": REV,
                                                     "start_time": "2026-12-07T10:00:00Z", "simulate": False}})
         post = self.posts(fake)[0]
         self.assertIn("Started the upgrade to GuestOS d3a3e2bb now for pae4o (moved up from batch 2, planned for "
@@ -231,7 +233,7 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("; qj5wi (not in the rollout plan): ", post)
         self.assertIn("Each gets its own NNS proposal, which DRE votes on as usual", post)
         self.assertNotIn("s3cret", json.dumps(fake.calls))
-        self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"], {"2026-12-07": 2})
+        self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 2)
         # The same message again: answered from the record, nothing started twice.
         bot2, fake2 = self.bot()
         bot2.turn()
@@ -241,16 +243,39 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("Started the upgrade", self.ask("qj5wi"))
         self.assertIn("Started the upgrade", self.ask("qj5wi"))  # the bot crashed before saving: Airflow says 409
         self.assertEqual(len(self.airflow.runs), 1)
-        self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"], {"2026-12-07": 1})
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"],
+                         {"2026-12-07": [f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9"]})
+
+    def test_a_run_airflow_has_but_the_state_lost_is_counted_once(self) -> None:
+        self.assertIn("Started the upgrade", self.ask("qj5wi"))
+        (self.dir / "state.json").write_text("{}")  # the bot crashed before saving its count
+        self.assertIn("Started the upgrade", self.ask("qj5wi"))  # Airflow says 409: the same run
+        self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 1)
 
     def test_a_start_time_later_on(self) -> None:
-        text = self.ask("qj5wi", start="2026-12-08T06:00:00Z")
-        self.assertIn("Started the upgrade to GuestOS d3a3e2bb from Tue 08 Dec 06:00 UTC for qj5wi", text)
-        self.assertEqual(self.airflow.runs["release-bot__qj5wi__d3a3e2bb__MSG-9"]["start_time"], "2026-12-08T06:00:00Z")
+        text = self.ask("qj5wi", start="2026-12-07T18:00:00Z")
+        self.assertIn("Started the upgrade to GuestOS d3a3e2bb from Mon 07 Dec 18:00 UTC for qj5wi", text)
+        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9"]["start_time"], "2026-12-07T18:00:00Z")
         past = self.ask("qj5wi", start="2026-12-01T06:00:00Z", mid="MSG-10")  # a past time means now
         self.assertIn("d3a3e2bb now for qj5wi", past)
-        self.assertEqual(self.ask("qj5wi", start="2026-12-20T06:00:00Z", mid="MSG-11"),
-                         "I start upgrades at most 7 days ahead; please ask closer to the time.")
+        # The one-subnet DAG's runs time out after 12 hours, waiting included.
+        self.assertIn("I start upgrades at most 10 hours ahead", self.ask("qj5wi", start="2026-12-08T06:00:00Z", mid="MSG-11"))
+        # A time given but unreadable is not "now".
+        self.assertEqual(self.ask("qj5wi", start="2026-12-09T25:00:00Z", mid="MSG-12"),
+                         "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC.")
+        self.assertEqual(len(self.airflow.runs), 2)
+
+    def test_a_simulated_rollout_is_never_the_version(self) -> None:
+        simulated = this_week()
+        simulated["conf"]["simulate"] = True
+        self.rollouts = [simulated]
+        self.assertIn("There's no rollout in progress (simulated ones don't count)", self.ask("qj5wi"))
+        newer = this_week()
+        newer["name"], newer["dispatch_time"] = "manual__2026-12-07T09:30:00+00:00", "2026-12-07T09:30:00Z"
+        newer["conf"] = {"git_revision": "f" * 40, "plan": "", "simulate": True}
+        self.rollouts = [this_week(), newer]
+        self.assertIn("GuestOS d3a3e2bb now for qj5wi", self.ask("qj5wi"))
+        self.assertEqual([c["git_revision"] for c in self.airflow.runs.values()], [REV])
 
     def test_subnets_it_leaves_alone(self) -> None:
         text = self.ask("io67a", "tdb26", "zzzzz")
@@ -296,10 +321,13 @@ class BotUpgradeTest(unittest.TestCase):
                       "DRE can start it by hand in Airflow", text)
 
     def test_at_most_six_a_day(self) -> None:
-        (self.dir / "state.json").write_text(json.dumps({"upgrades": {"2026-12-07": 5, "2026-11-01": 3}}))
+        (self.dir / "state.json").write_text(json.dumps({"upgrades": {"2026-12-07": [f"r{i}" for i in range(5)],
+                                                                      "2026-11-01": ["old"]}}))
         self.assertIn("I start at most 6 subnet upgrades a day", self.ask("pae4o", "qj5wi"))
         self.assertIn("Started the upgrade", self.ask("qj5wi"))
-        self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"], {"2026-12-07": 6})
+        upgrades = json.loads((self.dir / "state.json").read_text())["upgrades"]
+        self.assertEqual(list(upgrades), ["2026-12-07"])  # older days are dropped
+        self.assertEqual(len(upgrades["2026-12-07"]), 6)
 
     def test_standing_instructions_are_asked_and_fail_closed(self) -> None:
         (self.dir / "state.json").write_text(json.dumps({"rules": ["no upgrades outside the plan this week"]}))
