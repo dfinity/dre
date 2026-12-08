@@ -209,10 +209,15 @@ def upgraded(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, tupl
     return out
 
 
+def in_progress(rollouts: list[dict[str, Any]], now: dt.datetime) -> list[dict[str, Any]]:
+    """The recent rollouts still in progress that upgrade for real (not simulated)."""
+    return [r for r in recent(rollouts, now) if r.get("state") not in ACTIVE_SKIP
+            and (r.get("conf") or {}).get("simulate") is False]
+
+
 def active(rollouts: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any] | None:
     """The newest recent rollout still in progress that upgrades for real (not simulated), or None."""
-    going = [r for r in recent(rollouts, now) if r.get("state") not in ACTIVE_SKIP
-             and (r.get("conf") or {}).get("simulate") is False]
+    going = in_progress(rollouts, now)
     if not going:
         return None
     return max(going, key=lambda r: when(r.get("dispatch_time")) or now)

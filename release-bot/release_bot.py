@@ -1619,6 +1619,11 @@ class Bot:
             data = rollouts.fetch(self.opener)
         except rollouts.Unavailable as exc:
             return f"I couldn't read the rollout dashboard ({exc}), so I haven't started anything. Please ask again shortly."
+        if len(rollouts.in_progress(data, now)) > 1:
+            # A newer rollout waits for the older one to finish (wait_for_other_rollouts); the one-subnet
+            # DAG has no such gate, so which version a subnet should get isn't settled yet.
+            return (f"Two rollouts are in progress, the newer one waiting for the older, so I won't pick a version "
+                    f"for subnets now. {by_hand}")
         r = rollouts.active(data, now)
         rev = str(((r or {}).get("conf") or {}).get("git_revision", ""))
         if r is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
@@ -1699,9 +1704,23 @@ class Bot:
         except airflow.AirflowError as exc:
             self.log(f"Upgrade not started: {exc}")
             return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
+        try:
+            # An upgrade already queued or running for a subnet (another message asked first) is reused:
+            # two runs could both find no proposal and both submit one.
+            queued = {(str((x.get("conf") or {}).get("subnet_id")), str((x.get("conf") or {}).get("git_revision"))):
+                      str(x.get("dag_run_id", "")) for x in af.unfinished_runs()}
+        except airflow.AirflowError as exc:
+            self.log(f"Upgrade not started: {exc}")
+            return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
         when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
         ok: list[str] = []
         for sid, sub_rev, where in todo:
+            if (sid, sub_rev) in queued:
+                if queued[(sid, sub_rev)].startswith("release-bot__") and queued[(sid, sub_rev)] not in started.get(day, []):
+                    started.setdefault(day, []).append(queued[(sid, sub_rev)])  # one of mine: counted once
+                said.append(f"{sid[:5]} already has an upgrade to GuestOS {sub_rev[:8]} on its way: "
+                            f"{airflow.run_page(airflow.DEPLOY_DAG, queued[(sid, sub_rev)])}")
+                continue
             # Named after the subnet and the message only: the same message maps to the same run,
             # whichever rollout is in progress when it's answered again.
             run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid}__{mid}")[:250]

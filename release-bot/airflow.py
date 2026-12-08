@@ -149,6 +149,12 @@ class Airflow:
         out = self.api("PATCH", f"/dags/{dag_id}?update_mask=is_paused", {"is_paused": True})
         return out.get("is_paused") is True
 
+    def unfinished_runs(self, dag_id: str = DEPLOY_DAG) -> list[dict[str, Any]]:
+        """The runs of `dag_id` queued or running, each with its run id and conf."""
+        out = self.api("GET", f"/dags/{dag_id}/dagRuns?state=queued&state=running&limit=100")
+        runs = out.get("dag_runs")
+        return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+
     def trigger(self, run_id: str, conf: dict[str, Any], dag_id: str = DEPLOY_DAG) -> bool:
         """Start a run of `dag_id` named `run_id` with `conf` as its params. True when it started now,
         False when a run of that name exists already (started before: the same request again)."""

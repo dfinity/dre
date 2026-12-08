@@ -56,9 +56,13 @@ class FakeAirflow:
         self.calls.append((req.get_method(), path))
         if path == "/login/":
             return io.BytesIO(LOGIN_PAGE if req.get_method() == "GET" else b"<html>home</html>")
-        m = re.fullmatch(r"/api/v1/dags/([a-z_]+)(/dagRuns)?", path)
+        m = re.fullmatch(r"/api/v1/dags/([a-z_]+)(/dagRuns)?(\?.*)?", path)
         assert m, path
         dag_id = m.group(1)
+        if m.group(2) and req.get_method() == "GET":  # every run here is still queued
+            assert m.group(3) == "?state=queued&state=running&limit=100", path
+            return io.BytesIO(json.dumps({"dag_runs": [{"dag_run_id": k, "conf": v} for k, v in self.runs.items()],
+                                          "total_entries": len(self.runs)}).encode())
         if m.group(2):
             if self.post_status != 200:
                 raise urllib.error.HTTPError(req.full_url, self.post_status, "nope", {}, None)  # type: ignore[arg-type]
@@ -263,7 +267,7 @@ class BotUpgradeTest(unittest.TestCase):
 
     def test_a_run_that_exists_already_is_not_counted_again(self) -> None:
         self.assertIn("Started the upgrade", self.ask("qj5wi"))
-        self.assertIn("Started the upgrade", self.ask("qj5wi"))  # the bot crashed before saving: Airflow says 409
+        self.assertIn("qj5wi already has an upgrade to GuestOS d3a3e2bb on its way", self.ask("qj5wi"))
         self.assertEqual(len(self.airflow.runs), 1)
         self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"],
                          {"2026-12-07": [f"release-bot__{QJ5WI}__MSG-9"]})
@@ -271,15 +275,15 @@ class BotUpgradeTest(unittest.TestCase):
     def test_a_run_airflow_has_but_the_state_lost_is_counted_once(self) -> None:
         self.assertIn("Started the upgrade", self.ask("qj5wi"))
         (self.dir / "state.json").write_text("{}")  # the bot crashed before saving its count
-        self.assertIn("Started the upgrade", self.ask("qj5wi"))  # Airflow says 409: the same run
+        self.assertIn("already has an upgrade", self.ask("qj5wi"))  # Airflow has the run: reused, counted once
         self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 1)
 
     def test_a_start_time_later_on(self) -> None:
         text = self.ask("qj5wi", start="2026-12-07T18:00:00Z")
         self.assertIn("Started the upgrade to GuestOS d3a3e2bb from Mon 07 Dec 18:00 UTC for qj5wi", text)
         self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-9"]["start_time"], "2026-12-07T18:00:00Z")
-        past = self.ask("qj5wi", start="2026-12-01T06:00:00Z", mid="MSG-10")  # a past time means now
-        self.assertIn("d3a3e2bb now for qj5wi", past)
+        past = self.ask("pae4o", start="2026-12-01T06:00:00Z", mid="MSG-10")  # a past time means now
+        self.assertIn("d3a3e2bb now for pae4o", past)
         # The one-subnet DAG's runs time out after 12 hours, waiting included.
         self.assertIn("I start upgrades at most 10 hours ahead", self.ask("qj5wi", start="2026-12-08T06:00:00Z", mid="MSG-11"))
         # A time given but unreadable is not "now".
@@ -317,6 +321,21 @@ class BotUpgradeTest(unittest.TestCase):
         preparing["state"], preparing["batches"] = "preparing", {}
         self.rollouts = [preparing]
         self.assertIn("The rollout is still being prepared and its plan isn't out yet", self.ask("pae4o"))
+        self.assertEqual(self.airflow.runs, {})
+
+    def test_another_message_for_a_subnet_on_its_way_reuses_that_run(self) -> None:
+        self.assertIn("Started the upgrade", self.ask("qj5wi", start="2026-12-07T18:00:00Z"))
+        text = self.ask("qj5wi", "pae4o", start="2026-12-07T18:00:00Z", mid="MSG-20")
+        self.assertIn("for pae4o (moved up from batch 2", text)
+        self.assertIn(f"qj5wi already has an upgrade to GuestOS d3a3e2bb on its way: {airflow.BASE}", text)
+        self.assertEqual(sorted(c["subnet_id"] for c in self.airflow.runs.values()), [PAE4O, QJ5WI])
+
+    def test_overlapping_rollouts_pick_no_version(self) -> None:
+        newer = this_week()
+        newer["name"], newer["dispatch_time"] = "rc--2026-12-10_03-20", "2026-12-07T09:30:00Z"
+        newer["conf"] = {"git_revision": "b" * 40, "plan": "", "simulate": False}
+        self.rollouts = [this_week(), newer]
+        self.assertIn("Two rollouts are in progress, the newer one waiting for the older", self.ask("qj5wi"))
         self.assertEqual(self.airflow.runs, {})
 
     def test_a_simulated_rollout_is_never_the_version(self) -> None:
