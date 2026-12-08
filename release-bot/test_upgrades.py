@@ -103,21 +103,13 @@ class ThreadPromptTest(unittest.TestCase):
 
 
 class ParseUpgradeTest(unittest.TestCase):
-    def test_subnets_and_start(self) -> None:
+    def test_subnets_and_no_start_time(self) -> None:
         got = think.parse_choice({"action": "upgrade_subnets", "subnets": ["pae4o", "QJ5WI", "pae4o"],
                                   "start": "2026-12-08T07:00:00Z"})
-        self.assertEqual(got, {"action": "upgrade_subnets", "subnets": ["pae4o", "qj5wi"],
-                               "start": "2026-12-08T07:00:00+00:00"})
-        self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": "soon"}),
-                         {"action": "upgrade_subnets", "subnets": [PAE4O], "start": think.INVALID_START})
-        for blank in (" ", None):
-            self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": blank}),
-                             {"action": "upgrade_subnets", "subnets": [PAE4O]})
-        for odd in (1796721248, ["2026-12-08T07:00:00Z"], True):
-            self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": [PAE4O], "start": odd})["start"],
-                             think.INVALID_START)
-        self.assertEqual(think.parse_choice({"action": "upgrade_subnets", "subnets": ["qj5wi"],
-                                             "start": "2026-12-08T09:00:00+02:00"})["start"], "2026-12-08T07:00:00+00:00")
+        # Upgrades start now, always: a start time the AI gives anyway is dropped.
+        self.assertEqual(got, {"action": "upgrade_subnets", "subnets": ["pae4o", "qj5wi"]})
+        self.assertNotIn("start", json.dumps(think.ANSWER_TOOL))
+        self.assertNotIn('"start"', think.instruction_prompt("x", "Facts.", []))
 
     def test_anything_else_is_no_action(self) -> None:
         for subnets in (None, [], "pae4o", ["pae4o", "qj5wi", "io67a", "shefu"], ["pae4o; rm"], ["pae"], [""]):
@@ -296,19 +288,9 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("already has an upgrade", self.ask("qj5wi"))  # Airflow has the run: reused, counted once
         self.assertEqual(len(json.loads((self.dir / "state.json").read_text())["upgrades"]["2026-12-07"]), 1)
 
-    def test_upgrades_start_now_only(self) -> None:
-        # A run waiting for a later time wouldn't notice the rollout being paused meanwhile.
-        self.assertIn("I only start upgrades right away", self.ask("qj5wi", start="2026-12-07T18:00:00Z"))
-        self.assertEqual(self.airflow.runs, {})
-        soon = self.ask("qj5wi", start="2026-12-07T10:03:00Z", mid="MSG-10")  # within 5 minutes: now
-        self.assertIn("d3a3e2bb now for qj5wi", soon)
-        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-10"]["start_time"], "2026-12-07T10:00:00Z")
-        past = self.ask("pae4o", start="2026-12-01T06:00:00Z", mid="MSG-11")  # a past time means now
-        self.assertIn("d3a3e2bb now for pae4o", past)
-        # A time given but unreadable is not "now".
-        self.assertEqual(self.ask("qj5wi", start="2026-12-09T25:00:00Z", mid="MSG-12"),
-                         "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC.")
-        self.assertEqual(len(self.airflow.runs), 2)
+    def test_upgrades_start_now(self) -> None:
+        self.assertIn("d3a3e2bb now for qj5wi", self.ask("qj5wi", start="2026-12-08T07:00:00Z"))
+        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-9"]["start_time"], "2026-12-07T10:00:00Z")
 
     def test_a_subnet_with_a_run_to_another_version_waits_for_dre(self) -> None:
         self.airflow.runs["someone__qj5wi"] = {"subnet_id": QJ5WI, "git_revision": "c" * 40, "simulate": False}
