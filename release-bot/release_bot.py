@@ -1586,7 +1586,7 @@ class Bot:
                 return "There's no release candidate for this week yet, so I can't check PRs against it."
             text = str(m.get("text", ""))
             if not weekly.pr_numbers(text):  # "check this" under a PR link: the PRs are earlier in the thread
-                text = think.with_thread(text, self.earlier_in_thread(m))
+                text = "\n".join([t for _, t in self.earlier_in_thread(m)] + [text])  # whole messages, not cut
             return weekly.answer_text(text, rc, self.github)
         if action == "upgrade_subnets":
             return self.upgrade_subnets(choice, str(m.get("id", "")), w)
@@ -1631,7 +1631,7 @@ class Bot:
                         "please ask closer to the time.")
             start = max(asked, now)
         look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
-        todo: list[tuple[str, str]] = []  # (subnet id, where it stands in the plan)
+        todo: list[tuple[str, str, str]] = []  # (subnet id, its GuestOS revision, where it stands in the plan)
         said: list[str] = []
         for name in choice["subnets"]:
             found = rollouts.in_plan(r, name)
@@ -1652,6 +1652,9 @@ class Bot:
                     said.append(f"{sid[:5]}'s batch {n} starts at {rollouts.short(due)} anyway, so I left it to the rollout.")
                     continue
                 where = f"moved up from batch {n}, planned for {rollouts.planned(r, n)}"
+                # The plan may give a subnet its own revision: the batch's proposal must find the same one.
+                own = str(s.get("git_revision") or "")
+                sub_rev = own if re.fullmatch(r"[0-9a-f]{40}", own) else rev
             else:
                 try:
                     ids = look.mainnet_subnets(name)
@@ -1662,11 +1665,11 @@ class Bot:
                     said.append(f"{name} matches more than one subnet; please give more of its id." if ids
                                 else f"I can't find a subnet {name} on IC mainnet.")
                     continue
-                sid, where = ids[0], "not in the rollout plan"
+                sid, sub_rev, where = ids[0], rev, "not in the rollout plan"
             if sid == NNS_SUBNET:
                 said.append("I don't upgrade the NNS subnet outside the rollout; DRE does that.")
                 continue
-            todo.append((sid, where))
+            todo.append((sid, sub_rev, where))
         if not todo:
             return " ".join(said)
         day = now.date().isoformat()
@@ -1676,7 +1679,7 @@ class Bot:
         if len(started.get(day, [])) + len(todo) > MAX_UPGRADES_PER_DAY:
             return (f"I start at most {MAX_UPGRADES_PER_DAY} subnet upgrades a day, and this would go over. "
                     f"{by_hand}")
-        names = ", ".join(sid[:5] for sid, _ in todo)
+        names = ", ".join(sid[:5] for sid, _, _ in todo)
         allowed, why = self.rules_allow(f"upgrade subnets {names} to GuestOS {rev[:8]} from {rollouts.short(start)}",
                                         w, {})
         if not allowed:
@@ -1693,9 +1696,11 @@ class Bot:
             return f"I couldn't reach Airflow ({exc}), so I haven't started anything. {by_hand}"
         when = start.strftime("%Y-%m-%dT%H:%M:%SZ")
         ok: list[str] = []
-        for sid, where in todo:
-            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid}__{rev[:8]}__{mid}")[:250]
-            conf = {"subnet_id": sid, "git_revision": rev, "start_time": when, "simulate": False}
+        for sid, sub_rev, where in todo:
+            # Named after the subnet and the message only: the same message maps to the same run,
+            # whichever rollout is in progress when it's answered again.
+            run_id = re.sub(r"[^A-Za-z0-9_.~:+-]", "_", f"release-bot__{sid}__{mid}")[:250]
+            conf = {"subnet_id": sid, "git_revision": sub_rev, "start_time": when, "simulate": False}
             try:
                 af.trigger(run_id, conf)  # False: it exists already, from this same message
             except airflow.AirflowError as exc:
@@ -1704,7 +1709,8 @@ class Bot:
                 continue
             if run_id not in started.get(day, []):
                 started.setdefault(day, []).append(run_id)
-            ok.append(f"{sid[:5]} ({where}): {airflow.run_page(airflow.DEPLOY_DAG, run_id)}")
+            other = f", GuestOS {sub_rev[:8]} as its plan says" if sub_rev != rev else ""
+            ok.append(f"{sid[:5]} ({where}{other}): {airflow.run_page(airflow.DEPLOY_DAG, run_id)}")
         self.state["upgrades"] = {d: n for d, n in started.items() if d >= (now.date() - dt.timedelta(days=7)).isoformat()}
         if ok:
             from_ = "now" if start <= now else f"from {rollouts.short(start)}"

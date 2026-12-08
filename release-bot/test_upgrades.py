@@ -123,8 +123,8 @@ class AirflowTriggerTest(unittest.TestCase):
         self.assertEqual(str(ctx.exception), f"Airflow POST /api/v1/dags/{airflow.DEPLOY_DAG}/dagRuns: HTTP 403")
 
     def test_run_page(self) -> None:
-        self.assertEqual(airflow.run_page(airflow.DEPLOY_DAG, "release-bot__qj5wi__d3a3e2bb__MSG-9"),
-                         f"{airflow.BASE}/dags/{airflow.DEPLOY_DAG}/grid?dag_run_id=release-bot__qj5wi__d3a3e2bb__MSG-9")
+        self.assertEqual(airflow.run_page(airflow.DEPLOY_DAG, "release-bot__qj5wi__MSG-9"),
+                         f"{airflow.BASE}/dags/{airflow.DEPLOY_DAG}/grid?dag_run_id=release-bot__qj5wi__MSG-9")
 
 
 class BotUpgradeTest(unittest.TestCase):
@@ -209,6 +209,20 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertNotIn("later message", prompt)
         self.assertEqual(self.posts(fake)[0].split(",")[1].strip(), '"hello"')
 
+    def test_check_this_under_a_long_message_checks_its_prs_uncut(self) -> None:
+        (self.dir / "state.json").write_text(json.dumps({"weekly": {"week": "2026-12-03", "rc": "rc--2026-12-03_11-52"}}))
+        long = "x" * 500 + " is https://github.com/dfinity/ic/pull/7123 in this week's release?"
+        self.thread = [{"id": "MSG-1", "author": STEFAN, "createdAt": 1_000, "replyTo": "", "text": long}]
+        self.answers[(OPEN_MESSAGING, "listMentions")] = [
+            person_mention(9, author=OPERATOR, replyTo="MSG-1", createdAt=2_000, text="check this")]
+        self.ai = ai({"action": "check_prs"})
+        gh = gh_for(run())
+        gh.responses["repos/dfinity/ic/pulls/7123"] = {"number": 7123, "state": "open", "title": "a fix", "merged": False}
+        bot, fake = self.bot()
+        bot.github = gh
+        bot.turn()
+        self.assertIn("#7123 (a fix) is still open, so it isn't in rc--2026-12-03_11-52", self.posts(fake)[0])
+
     def test_a_top_level_mention_reads_no_thread(self) -> None:
         self.answers[(OPEN_MESSAGING, "listMentions")] = [person_mention(9, author=OPERATOR, text="status?")]
         bot, fake = self.bot()
@@ -223,9 +237,9 @@ class BotUpgradeTest(unittest.TestCase):
         bot, fake = self.bot()
         bot.turn()
         self.assertEqual(self.airflow.runs, {
-            f"release-bot__{PAE4O}__d3a3e2bb__MSG-9": {"subnet_id": PAE4O, "git_revision": REV,
+            f"release-bot__{PAE4O}__MSG-9": {"subnet_id": PAE4O, "git_revision": REV,
                                                     "start_time": "2026-12-07T10:00:00Z", "simulate": False},
-            f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9": {"subnet_id": QJ5WI, "git_revision": REV,
+            f"release-bot__{QJ5WI}__MSG-9": {"subnet_id": QJ5WI, "git_revision": REV,
                                                     "start_time": "2026-12-07T10:00:00Z", "simulate": False}})
         post = self.posts(fake)[0]
         self.assertIn("Started the upgrade to GuestOS d3a3e2bb now for pae4o (moved up from batch 2, planned for "
@@ -244,7 +258,7 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertIn("Started the upgrade", self.ask("qj5wi"))  # the bot crashed before saving: Airflow says 409
         self.assertEqual(len(self.airflow.runs), 1)
         self.assertEqual(json.loads((self.dir / "state.json").read_text())["upgrades"],
-                         {"2026-12-07": [f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9"]})
+                         {"2026-12-07": [f"release-bot__{QJ5WI}__MSG-9"]})
 
     def test_a_run_airflow_has_but_the_state_lost_is_counted_once(self) -> None:
         self.assertIn("Started the upgrade", self.ask("qj5wi"))
@@ -255,7 +269,7 @@ class BotUpgradeTest(unittest.TestCase):
     def test_a_start_time_later_on(self) -> None:
         text = self.ask("qj5wi", start="2026-12-07T18:00:00Z")
         self.assertIn("Started the upgrade to GuestOS d3a3e2bb from Mon 07 Dec 18:00 UTC for qj5wi", text)
-        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__d3a3e2bb__MSG-9"]["start_time"], "2026-12-07T18:00:00Z")
+        self.assertEqual(self.airflow.runs[f"release-bot__{QJ5WI}__MSG-9"]["start_time"], "2026-12-07T18:00:00Z")
         past = self.ask("qj5wi", start="2026-12-01T06:00:00Z", mid="MSG-10")  # a past time means now
         self.assertIn("d3a3e2bb now for qj5wi", past)
         # The one-subnet DAG's runs time out after 12 hours, waiting included.
@@ -264,6 +278,23 @@ class BotUpgradeTest(unittest.TestCase):
         self.assertEqual(self.ask("qj5wi", start="2026-12-09T25:00:00Z", mid="MSG-12"),
                          "I couldn't read the start time you asked for, so I haven't started anything. Please give it in UTC.")
         self.assertEqual(len(self.airflow.runs), 2)
+
+    def test_a_subnet_the_plan_gives_its_own_revision_gets_that_one(self) -> None:
+        self.rollouts[0]["batches"]["2"]["subnets"][0]["git_revision"] = "a" * 40
+        text = self.ask("pae4o", "qj5wi")
+        self.assertIn("pae4o (moved up from batch 2, planned for Tue 08 Dec 07:00 UTC, GuestOS aaaaaaaa as its plan says)", text)
+        self.assertEqual({c["subnet_id"]: c["git_revision"] for c in self.airflow.runs.values()},
+                         {PAE4O: "a" * 40, QJ5WI: REV})
+
+    def test_the_same_message_is_the_same_run_whatever_the_rollout(self) -> None:
+        self.assertIn("Started the upgrade", self.ask("qj5wi"))
+        (self.dir / "state.json").write_text("{}")  # crashed before saving the answer
+        newer = this_week()
+        newer["name"], newer["dispatch_time"] = "manual__2026-12-07T09:30:00+00:00", "2026-12-07T09:30:00Z"
+        newer["conf"] = {"git_revision": "b" * 40, "plan": "", "simulate": False}
+        self.rollouts = [this_week(), newer]
+        self.ask("qj5wi")
+        self.assertEqual(list(self.airflow.runs), [f"release-bot__{QJ5WI}__MSG-9"])
 
     def test_a_simulated_rollout_is_never_the_version(self) -> None:
         simulated = this_week()
