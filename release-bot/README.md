@@ -82,6 +82,16 @@ The rollout's own gate holds a subnet while page alerts fire on it right after i
 
 It needs `RELEASE_BOT_PAUSE=1` and an Airflow login in the file `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` (the `release-bot-airflow` secret). Airflow's API takes only login sessions, so the bot logs in the way the rollout dashboard does: the login page's CSRF token, the form, then the API with the session cookie. Without either, it still says the alert, and that it couldn't pause. The credentials are never logged or said.
 
+## Watching the channel (off by default)
+
+With `RELEASE_BOT_WATCH=1` the bot reads every person's message in `#eng-release`, top-level and in threads, not only those that mention it (`watch_turn`). For each one the AI decides, with the same read-only lookups, between staying quiet (most messages), replying in the message's thread when it can add something concrete (a release or rollout question nobody answered, a PR asked about, a problem its facts show), or reacting with one emoji (👀 ✅ 👍). A message that doesn't mention the bot never makes it act: upgrades, holds and standing instructions still need a mention, and the AI's choices don't include them.
+
+- It starts from now: history isn't read. Mentions of the bot are left to the mentions, the weekly thread to its own step; agents, integrations and the bot itself are never watched.
+- At most 3 messages a turn (the rest wait) and 20 an hour (beyond that they pass unread, to keep the AI budget for mentions); the mentions are answered first and share the turn's 5 replies.
+- Each look queues what was posted up to its cutoff (the newest page's latest time, or the clock less 30 s of allowed skew), so a message waiting for a later turn isn't lost however the pages move; a thread with a reply past the cutoff is read again directly until it's queued. A new reply in a thread whose root is older than the pages read (about 50 top-level messages back) isn't seen.
+- Each message is taken off the queue before anything is said about it, so nothing is answered twice; an emoji the bot already put on a message isn't put again (`react` toggles).
+- Without the AI (budget spent, no route), watched messages pass unread, and the channel hears why once a day, as for mentions.
+
 ## Upgrading a subnet outside the rollout (off by default)
 
 With `RELEASE_BOT_UPGRADES=1` and the Airflow login (the same `release-bot-airflow` secret as pausing), an operator can ask the bot to upgrade subnets sooner than their batch, or ones the week's rollout plan doesn't have (a subnet created after Sunday's plan): "please upgrade pae4o and qj5wi today". The AI names the subnets (`upgrade_subnets`); the code decides and acts:
@@ -151,6 +161,7 @@ Environment variables:
 | `RELEASE_BOT_ROLLOUTS` | `0` | `1` says in `#eng-release` when a rollout starts, is held by alerts, fails or finishes |
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
 | `RELEASE_BOT_PAUSE` | `0` | `1` pauses the rollout on a new page alert on a subnet it upgraded (needs the credentials file) |
+| `RELEASE_BOT_WATCH` | `0` | `1` reads every person's message in `#eng-release` and replies or reacts where the AI says it helps (never acts) |
 | `RELEASE_BOT_UPGRADES` | `0` | `1` lets operators ask for subnets to be upgraded outside the rollout's batches (needs the credentials file) |
 | `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` | `/var/run/release-bot-airflow/credentials` | Airflow login: `user:password`, two lines, `username=`/`password=` lines, or JSON |
 | `RELEASE_BOT_AIRFLOW_URL` | `https://airflow.dm1-dre1.dfinity.network` | Airflow's webserver |
