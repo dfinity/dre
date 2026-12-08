@@ -47,6 +47,9 @@ class FakeAirflow:
         body = req.data
         self.calls.append((req.get_method(), path, body))
         if path == "/login/":
+            if req.get_method() == "POST" and req.get_header("Referer") != airflow.BASE + "/login/":
+                # Airflow's CSRF check over HTTPS: no Referer from the same site, HTTP 400.
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)  # type: ignore[arg-type]
             return io.BytesIO(LOGIN_PAGE if req.get_method() == "GET" else b"<html>home</html>")
         if self.expire_once:
             self.expire_once = False
