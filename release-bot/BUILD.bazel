@@ -5,7 +5,7 @@ load("@//tools/python:py_oci_image.bzl", "py_oci_image")
 
 py_library(
     name = "release_bot_lib",
-    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
+    srcs = ["act.py", "airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
     imports = ["."],
     tags = ["typecheck"],
 )
@@ -13,7 +13,7 @@ py_library(
 py_binary(
     name = "release-bot",
     main = "release_bot.py",
-    srcs = ["airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
+    srcs = ["act.py", "airflow.py", "hook.py", "lookups.py", "notes.py", "release.py", "release_bot.py", "reschedule.py", "rollouts.py", "think.py", "weekly.py"],
     # release_bot.py imports weekly as a top-level module; the binary
     # doesn't put its own directory on sys.path otherwise.
     imports = ["."],
@@ -101,6 +101,14 @@ py_test(
 )
 
 py_test(
+    name = "act_test",
+    srcs = ["test_act.py", "test_lookups.py", "test_notes.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
+    main = "test_act.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+py_test(
     name = "hook_test",
     srcs = ["test_hook.py", "test_release_bot.py"],
     main = "test_hook.py",
@@ -148,11 +156,48 @@ tar(
     mtree = ":dfx_mtree",
 )
 
+# DRE's dre CLI at /usr/local/bin/dre, for the open tools (act.py), in its own layer like dfx.
+# It's published for x86_64 Linux only: the arm64 image goes without it, and the tool says so.
+copy_file(
+    name = "dre_bin",
+    src = "@dre_linux_x86_64//file",
+    out = "dre_bin/dre",
+    is_executable = True,
+)
+
+mtree_spec(
+    name = "dre_mtree_spec",
+    srcs = [":dre_bin"],
+)
+
+genrule(
+    name = "dre_mtree_without_runfiles",
+    srcs = [":dre_mtree_spec"],
+    outs = ["dre_mtree_without_runfiles.spec"],
+    cmd = "grep -v '\\.runfiles' $< >$@",
+)
+
+mtree_mutate(
+    name = "dre_mtree",
+    mtree = ":dre_mtree_without_runfiles",
+    strip_prefix = "release-bot/dre_bin",
+    package_dir = "usr/local/bin",
+)
+
+tar(
+    name = "dre_layer",
+    srcs = [":dre_bin"],
+    mtree = ":dre_mtree",
+)
+
 # Published by the main workflow as ghcr.io/dfinity/dre/release-bot:<commit>.
 # Runs as /release-bot/release-bot; see README.md for the container setup.
 py_oci_image(
     name = "oci_image",
     base = "//images:ubuntu_24_04",
     binary = ":release-bot",
-    tars = [":dfx_layer"],
+    tars = [":dfx_layer"] + select({
+        "@platforms//cpu:x86_64": [":dre_layer"],
+        "//conditions:default": [],
+    }),
 )

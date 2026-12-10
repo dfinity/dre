@@ -110,6 +110,25 @@ The bot won't:
 
 DRE still votes on every proposal.
 
+## Open tools (off by default)
+
+The actions below cover what was foreseen; everything else used to end in "DRE has to do it by hand" (taking an RC out of `release-index.yaml` to use the next day's cut, re-running an Airflow task, a feature build). With `RELEASE_BOT_ACT=1` the AI also gets general tools over the systems DRE runs the release with (`act.py`), and the code keeps the limits:
+
+| Tool | Runs at once | Waits for a DRE approver |
+| --- | --- | --- |
+| `airflow` | GET on the rollout DAGs (`RELEASE_BOT_AIRFLOW_DAGS`, default `rollout_ic_os_to_mainnet_*`): runs, conf, tasks, logs | POST and PATCH there: trigger a run, clear tasks, set a run's or a task's state, pause or unpause |
+| `dre_file` | reading a file on dfinity/dre's main (lines or a phrase) | |
+| `open_dre_pr` | opening a PR that edits dfinity/dre's data files (`RELEASE_BOT_PR_PATHS`, default `release-index.yaml`, `feature-builds.yaml`, `feature-owners.yaml`, `cordoned_features.yaml`, `replica-releases/*`), each edit an exact replacement of text found once | |
+| `merge_dre_pr` | | merging an open dfinity/dre PR (squash), at the commit shown when it was asked for; branch protection still applies |
+| `dre` | the `dre` CLI as a dry run (`--dry-run`): its output is what it would submit | with `submit`, the same command for real (`--yes`), with the deployment's neuron; DRE still votes |
+
+- **Approval.** A change that waits is stored with an id (`A3`) and the bot says in the thread what it is, why, and how to approve it. One of `RELEASE_BOT_APPROVERS` (Open Team member ids) mentions the bot with `approve A3`, or `reject A3`; no AI is involved, and exactly the stored call runs, whatever the AI said later. The approval is saved before the call runs, so a crash can't run it twice. Unapproved changes expire after 6 hours, and at most 10 wait at once. With no approvers set, nothing can be approved.
+- **Never.** `dre vote`, `dre neuron` (moving ICP), `dre upgrade` and `dre qualify` are refused, as are `--yes`, `--dry-run` and credential flags from the AI. PRs never touch code, CI or build files: a PR branch in this repository runs its own workflows with the repository's secrets. Airflow is reached on the rollout DAGs only, and never with DELETE.
+- **Who.** The tools are offered for operators' instructions only (`RELEASE_BOT_OPERATORS`), never while watching the channel. Each PR opened and each change queued, approved or rejected is journaled with who asked.
+- **Budget.** An instruction may take up to 10 AI calls with the tools (5 without).
+
+The `dre` CLI (v0.8.1) ships in the x86_64 image at `/usr/local/bin/dre` (`RELEASE_BOT_DRE`); there's no arm64 build, and there the tool says it isn't installed. Submitting needs a neuron in the deployment (`PRIVATE_KEY_PEM` and the neuron id, as for `dre` anywhere); without one, only dry runs work.
+
 ## DRE's instructions
 
 Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instructions (`think.py`). The bot asks Open Agents' AI to map the message to one action, then does it with its own checks:
@@ -173,6 +192,11 @@ Environment variables:
 | `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |
 | `RELEASE_BOT_IC_LOGS` | `https://elasticsearch.mainnet.dfinity.network` | IC node logs |
 | `RELEASE_BOT_LOOKUPS` | `1` | `0` answers DRE's instructions from the bot's facts alone, without lookups |
+| `RELEASE_BOT_ACT` | `0` | `1` gives DRE's instructions the open tools: Airflow's API, PRs in dfinity/dre and the `dre` CLI, changes approved by DRE |
+| `RELEASE_BOT_APPROVERS` | (none) | comma-separated Open Team member ids who may approve the open tools' changes (`approve A3`) |
+| `RELEASE_BOT_AIRFLOW_DAGS` | `rollout_ic_os_to_mainnet_*` | the Airflow DAGs the `airflow` tool reaches (patterns) |
+| `RELEASE_BOT_PR_PATHS` | `release-index.yaml,feature-builds.yaml,feature-owners.yaml,cordoned_features.yaml,replica-releases/*` | the dfinity/dre files `open_dre_pr` may edit (patterns) |
+| `RELEASE_BOT_DRE` | `/usr/local/bin/dre` | the `dre` CLI |
 | `RELEASE_BOT_OPERATORS` | (none) | comma-separated Open Team member ids whose mentions are instructions; `*` for every person. Each instruction is journaled with who gave it |
 | `GITHUB_TOKEN` | (none) | for GitHub's API: raises the read limit, and lets the bot open the base PR |
 | `GITHUB_TOKEN` | unset | optional read-only token for GitHub's API |

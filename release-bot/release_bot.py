@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, cast
 
+import act
 import airflow
 import hook
 import lookups
@@ -152,6 +153,13 @@ WATCH_QUEUE = 100  # messages queued at most; the oldest beyond it pass unread
 # RELEASE_BOT_RESCHEDULE=1, and only with the Airflow credentials file. The bot replaces the
 # week's run with one whose plan has the change, and stops the old one once the new plan checks out.
 RESCHEDULE = os.environ.get("RELEASE_BOT_RESCHEDULE", "0") == "1"
+# Open tools for DRE's instructions (act.py): Airflow's API on the rollout DAGs, PRs in dfinity/dre and
+# the dre CLI. Reads, dry runs and opening PRs happen at once; every other change waits until one of
+# RELEASE_BOT_APPROVERS (Open Team member ids) mentions the bot with "approve A<n>".
+ACT = os.environ.get("RELEASE_BOT_ACT", "0") == "1"
+APPROVERS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_APPROVERS", "").split(",") if m.strip())
+# AI calls for one message with the open tools: reading, then changing, take more steps than lookups alone.
+ACT_STEPS = 10
 # Not while the next batch starts this soon: replacing the run takes a few minutes.
 RESCHEDULE_CLEAR = dt.timedelta(minutes=15)
 # A new run whose plan hasn't checked out after this long is cancelled; the old run goes on.
@@ -410,6 +418,10 @@ class Bot:
     rollout_looked: float | None = None
     # How Airflow is reached (airflow.Airflow's open_); tests pass their own.
     airflow_open: Callable[..., Any] | None = None
+    # The open tools' record for the message being worked out (ACT): what they did and queued.
+    actor: act.Act | None = None
+    # How the dre CLI is run (act.Act's run); tests pass their own.
+    dre_run: Callable[..., Any] = subprocess.run
     # A stop (SIGTERM) that came while claiming or ending a turn, held until that call is done.
     stop_pending: bool = False
     shield: int = 0
@@ -929,14 +941,14 @@ class Bot:
         self.chat_calls = 0
         if LOOKUPS and (self.chat_off_until is None or self.now() >= self.chat_off_until):
             try:
-                return self.decide_with_lookups(text, facts, rules, w)
+                return self.decide_with_lookups(text, facts, rules, w, m)
             except LimitReached:
                 raise
             except CallError as exc:
                 self.log(f"Lookups unavailable, answering from the facts: {str(exc)[:300]}")
                 if isinstance(exc, ChatRefused):
                     self.chat_off_until = self.now() + dt.timedelta(seconds=CHAT_RETRY_S)
-                if self.chat_calls >= think.MAX_STEPS:
+                if self.chat_calls >= self.max_steps():
                     raise  # the message's last call failed: no further one
         return think.parse_instruction(self.think(think.instruction_prompt(text, facts, rules)))
 
@@ -963,12 +975,32 @@ class Bot:
             out.append(("you (Release Agent)" if author == EXPECTED_MEMBER else author, str(t.get("text", ""))))
         return out
 
-    def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any]) -> dict[str, Any]:
-        """The AI's lookups-then-answer loop: at most think.MAX_STEPS calls, the last one must answer."""
+    def max_steps(self) -> int:
+        """AI calls one instruction may take: more with the open tools (ACT)."""
+        return ACT_STEPS if ACT else think.MAX_STEPS
+
+    def decide_with_lookups(self, text: str, facts: str, rules: list[str], w: dict[str, Any],
+                            m: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The AI's lookups-then-answer loop: at most max_steps() calls, the last one must answer.
+
+        With ACT, the AI also has the open tools (act.py); what they did or queued for approval is
+        kept in self.actor, for the answer (see instruction())."""
         look = lookups.Lookups(self.github, rc=str(w.get("rc") or ""), week=str(w.get("week") or ""),
                                opener=self.opener, now=self.now)
-        return self.lookup_loop(look, think.system_prompt(facts, rules), text, think.ANSWER_TOOL,
-                                think.parse_choice, think.parse_text_answer)
+        if not ACT:
+            return self.lookup_loop(look, think.system_prompt(facts, rules), text, think.ANSWER_TOOL,
+                                    think.parse_choice, think.parse_text_answer)
+        m = m or {}
+        self.actor = act.Act(self.github, self.state, now=self.now, airflow_session=self.act_airflow,
+                             run=self.dre_run, asked_by=str(m.get("author", "")), message=str(m.get("id", "")))
+        return self.lookup_loop(act.Toolbox(look, self.actor), think.system_prompt(facts, rules) + "\n\n" + act.PROMPT,
+                                text, think.ANSWER_TOOL, think.parse_choice, think.parse_text_answer,
+                                tools=[*lookups.TOOLS, *act.TOOLS], steps=ACT_STEPS)
+
+    def act_airflow(self) -> airflow.Airflow | None:
+        """An Airflow session for the open tools, with the bot's login; None without one."""
+        creds = airflow.read_credentials()
+        return airflow.Airflow(*creds, open_=self.airflow_open) if creds else None
 
     # ---- watching the channel (RELEASE_BOT_WATCH) --------------------------------------------
     def watch_candidates(self) -> list[dict[str, Any]]:
@@ -1158,16 +1190,17 @@ class Bot:
                 counts["quiet"] += 1
         return ", ".join(f"{n} {what}" for what, n in counts.items() if n) or "nothing decided yet"
 
-    def lookup_loop(self, look: lookups.Lookups, system: str, text: str, answer_tool: dict[str, Any],
-                    parse: Callable[[Any], dict[str, Any]], parse_text: Callable[[str], dict[str, Any]]
-                    ) -> dict[str, Any]:
-        """Lookups, then the `answer_tool`: at most think.MAX_STEPS AI calls, the last one must answer.
-        `parse` checks the tool's input; `parse_text` reads an answer given as text instead."""
+    def lookup_loop(self, look: lookups.Lookups | act.Toolbox, system: str, text: str, answer_tool: dict[str, Any],
+                    parse: Callable[[Any], dict[str, Any]], parse_text: Callable[[str], dict[str, Any]],
+                    tools: list[dict[str, Any]] | None = None, steps: int = 0) -> dict[str, Any]:
+        """Lookups (or `tools`, run by `look`), then the `answer_tool`: at most `steps` AI calls, the last
+        one must answer. `parse` checks the tool's input; `parse_text` reads an answer given as text instead."""
+        steps = steps or think.MAX_STEPS
         messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
-        for step in range(think.MAX_STEPS):
-            final = step == think.MAX_STEPS - 1
+        for step in range(steps):
+            final = step == steps - 1
             self.chat_calls += 1  # counted before the call: a failed one may still be metered
-            blocks = self.think_chat(think.chat_request(system, messages, lookups.TOOLS, final, answer_tool))
+            blocks = self.think_chat(think.chat_request(system, messages, tools or lookups.TOOLS, final, answer_tool))
             uses = [b for b in blocks if b.get("type") == "tool_use"]
             answer = next((u for u in uses if u.get("name") == answer_tool["name"]), None)
             if answer is not None:
@@ -1189,7 +1222,7 @@ class Bot:
                 results.append({"type": "tool_result", "tool_use_id": use.get("id"), "content": out,
                                 **({"is_error": True} if failed else {})})
             messages.append({"role": "user", "content": results})
-        raise LimitReached(f"no answer after {think.MAX_STEPS} AI calls", safe="the AI didn't answer")
+        raise LimitReached(f"no answer after {steps} AI calls", safe="the AI didn't answer")
 
     def base_window_open(self, w: dict[str, Any]) -> bool:
         """Base for the week's release candidate is worth adding until Sunday's rollout plan (18:00 UTC)."""
@@ -1694,7 +1727,9 @@ class Bot:
         mid = str(m.get("id", ""))
         if mid in done:
             return done[mid]
+        self.actor = None
         text = self.apply_instruction(m, w)
+        text = self.with_act_notes(text, m)
         done[mid] = text
         self.state["instructions"] = dict(list(done.items())[-50:])
         self.state["weekly"] = w
@@ -1715,7 +1750,41 @@ class Bot:
             b["prMerged"] = True
             w["base"] = b
 
+    def with_act_notes(self, text: str, m: dict[str, Any]) -> str:
+        """The answer, with what the open tools did for the message (PRs opened) and what waits for an
+        approver, said by the code whatever the AI wrote; each queued change journaled with who asked."""
+        actor, self.actor = self.actor, None
+        if actor is None:
+            return text
+        opened = [u for u in actor.opened if u not in text]
+        queued = actor.queued_text()
+        who = m.get("author", "?")
+        self.state["unjournaled"] = [*(self.state.get("unjournaled") or []),
+                                     *(f"{who} opened {u.rsplit('/', 1)[-1]}" for u in actor.opened),
+                                     *(f"{who} queued {pid}" for pid in actor.queued)]
+        extra = ([f"Opened {', '.join(opened)}."] if opened else []) + ([queued] if queued else [])
+        return "\n\n".join([text, *extra]) if extra else text
+
+    def approval(self, m: dict[str, Any], verb: str, pid: str) -> str:
+        """An approver's "approve A3" or "reject A3": no AI involved. The approval is saved before
+        the change runs, so a crash in between never runs it twice (it's left for DRE to check)."""
+        who = str(m.get("author", "?"))
+        actor = act.Act(self.github, self.state, now=self.now, airflow_session=self.act_airflow, run=self.dre_run,
+                        asked_by=who, message=str(m.get("id", "")))
+        answer = actor.decide(verb, pid, who, APPROVERS)
+        if answer:
+            if answer.startswith("Rejected"):
+                self.state["unjournaled"] = [*(self.state.get("unjournaled") or []), f"{who} rejected {pid}"]
+            return answer
+        self.state["unjournaled"] = [*(self.state.get("unjournaled") or []), f"{who} approved {pid}"]
+        self.save_state()
+        return actor.execute(pid)
+
     def apply_instruction(self, m: dict[str, Any], w: dict[str, Any]) -> str:
+        if ACT:
+            asked = act.parse_approval(str(m.get("text", "")))
+            if asked:
+                return self.approval(m, *asked)
         rules = list(self.state.get("rules") or [])
         self.refresh_base_pr(w)
         # Fresh facts before the AI words its answer. Reads only: anything the look
