@@ -55,6 +55,21 @@ releases:
         version: f195ba756bc3bf170a2888699e5e74101fdac6ba
 ```
 
+Each `changelog_base` entry can also have an optional `commit` key.  When set, the list of changes is computed from that commit instead of from the commit of the referenced version, while the release notes still name the referenced version as the base.  Use it when the referenced version's commit is not in the history of the version being released, for example after the IC repository history was rewritten: set `commit` to the rewritten equivalent of the referenced version's commit.  Without it, the changelog would span the whole repository history and the release controller would stop with `max commits limit reached`.
+
+```yaml
+releases:
+  - rc_name: rc--2026-12-10_10-40
+    versions:
+      - name: base
+        version: eeddfb48044b577262ce5582cd3956a98f9fa219
+        changelog_base:
+          GuestOS:
+            rc_name: rc--2026-12-03_11-52
+            name: base
+            commit: f7c49e4ac7341134213d6a9551efa99f2ef848b7
+```
+
 Finally, changelog generation can be suppressed entirely by adding `security_fix: true` to a version.  This creates an abridged release notes containing no changes at all, and indicating to the users that the code plus the changes will be available at a later date.  Use this flag when a release must be performed from the private security-fixes-only repository, as otherwise the changelog code will not work.
 
 ```yaml

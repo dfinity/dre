@@ -7,6 +7,8 @@
 #       HostOS or GuestOS:
 #         rc_name: <reference RC name>
 #         name: <version name>
+#         commit: <optional; commit to compute the changes from, e.g. the
+#                  rewritten equivalent of the reference version's commit>
 # - Use 'ignored_proposals' (top-level) to force the reconciler to forget
 #   specific NNS election proposals when it builds its in-memory state, so
 #   the affected versions go back to the "no proposal" state and a fresh

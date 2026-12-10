@@ -313,10 +313,17 @@ class OrdinaryReleaseNotesRequest(ReleaseNotesRequest):
         base_release_tag: str,
         base_release_commit: str,
         os_kind: OsKind,
+        changes_since_commit: str | None = None,
     ):
         super().__init__(release_tag, release_commit, os_kind)
         self.base_release_tag = base_release_tag
         self.base_release_commit = base_release_commit
+        # Commit the list of changes is computed from.  Defaults to the base
+        # release commit; differs from it only when the base release commit is
+        # not in the history of the release commit (e.g. after a rewrite of the
+        # IC repository history), in which case it is the base release's
+        # equivalent in the current history.
+        self.changes_since_commit = changes_since_commit or base_release_commit
 
 
 class PreparedReleaseNotes(str):
@@ -358,12 +365,13 @@ def prepare_release_notes(
             request.os_kind,
             release_changes(
                 ic_repo,
-                request.base_release_commit,
+                request.changes_since_commit,
                 request.release_commit,
                 os_change_determinator,
                 request.os_kind,
                 max_commits,
             ),
+            changes_since_commit=request.changes_since_commit,
         )
     )
 
@@ -585,9 +593,19 @@ def release_notes_markdown(
     release_commit: str,
     os_kind: OsKind,
     change_infos: dict[str, list[Change]],
+    changes_since_commit: str | None = None,
 ) -> str:
     """Generate release notes in markdown format."""
-    merge_base = ic_repo.merge_base(base_release_commit, release_commit)
+    changes_since_commit = changes_since_commit or base_release_commit
+    merge_base = ic_repo.merge_base(changes_since_commit, release_commit)
+    # GitHub comparisons need a revision in the same history as the release;
+    # the base release tag is not one when the changes are computed from an
+    # override commit (e.g. after a rewrite of the IC repository history).
+    compare_base = (
+        base_release_tag
+        if changes_since_commit == base_release_commit
+        else changes_since_commit
+    )
 
     reviewers_text = "\n".join(
         [
@@ -610,8 +628,9 @@ This release is based on changes since [{base_release_tag}](https://dashboard.in
 Please note that some commits may be excluded from this release if they're not relevant, or not modifying the {os_kind} image.
 Additionally, descriptions of some changes might have been slightly modified to fit the release notes format.
 
-To see a full list of commits added since last release, compare the revisions on [GitHub](https://github.com/dfinity/ic/compare/{base_release_tag}...{release_tag}).
+To see a full list of commits added since last release, compare the revisions on [GitHub](https://github.com/dfinity/ic/compare/{compare_base}...{release_tag}).
 """.format(
+        compare_base=compare_base,
         base_release_tag=base_release_tag,
         base_release_commit=base_release_commit,
         release_tag=release_tag,
@@ -619,14 +638,14 @@ To see a full list of commits added since last release, compare the revisions on
         reviewers_text=reviewers_text,
         os_kind=os_kind,
     )
-    if merge_base != base_release_commit:
+    if merge_base != changes_since_commit:
         notes += """
 This release diverges from the latest release. Merge base is [{merge_base}](https://github.com/dfinity/ic/tree/{merge_base}).
-Changes [were removed](https://github.com/dfinity/ic/compare/{release_tag}...{base_release_tag}) from this release.
+Changes [were removed](https://github.com/dfinity/ic/compare/{release_tag}...{compare_base}) from this release.
 """.format(
             merge_base=merge_base,
             release_tag=release_tag,
-            base_release_tag=base_release_tag,
+            compare_base=compare_base,
         )
 
     def format_change(change: Change) -> str:
