@@ -212,7 +212,9 @@ class ActTest(unittest.TestCase):
                      ["get", "--private-key-pem=/x"], ["get", "--neuron-id", "1"], ["get", "--hsm-pin", "1"],
                      ["get", "--neuron", "1"], ["get", "--proposer=1"], ["get", "--ic-admin", "/bin/sh"],
                      ["get", "--nns-urls", "https://elsewhere"], ["--network", "mainnet", "vote"],
-                     ["proposals", "vote"], ["get", "-y"]):
+                     ["proposals", "vote"], ["get", "-y"],
+                     ["proposals", "--forum-post-link", "discourse", "--discourse-api-url", "https://elsewhere"],
+                     ["proposals", "--discourse-api-user=x"], ["get", "--api-token", "t"]):
             out, failed = self.actor().run("dre", {"args": args})
             self.assertTrue(failed, args)
         self.assertEqual(self.ran, [])
@@ -260,6 +262,50 @@ class ActTest(unittest.TestCase):
                 time.sleep(0.05)
             else:
                 self.fail("the child survived the timeout")
+
+    def test_a_stop_kills_the_whole_process_group_too(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "child"
+            cmd = ["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"]
+            real = subprocess.Popen.communicate
+
+            def stopped(proc: subprocess.Popen[str], *a: Any, **kw: Any) -> Any:
+                if kw.get("timeout") is None:
+                    return real(proc, *a, **kw)
+                for _ in range(100):
+                    if pidfile.exists() and pidfile.read_text().strip():
+                        break
+                    time.sleep(0.02)
+                raise SystemExit(0)  # what SIGTERM is in the bot
+            with mock.patch.object(subprocess.Popen, "communicate", stopped), self.assertRaises(SystemExit):
+                act.run_group(cmd, timeout=60)
+            child = int(pidfile.read_text())
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the child survived the stop")
+
+    def test_a_pr_needs_time_for_all_its_calls(self) -> None:
+        a = act.Act(self.gh, self.state, now=lambda: NOW, run=self.dre_run, time_left=lambda: 100.0)  # type: ignore[arg-type]
+        out, failed = a.run("open_dre_pr", {"title": "t", "edits": [{"path": "release-index.yaml", "old": TODAY, "new": ""}]})
+        self.assertTrue(failed)
+        self.assertIn("not enough time", out)
+        self.assertEqual(self.gh.sent, [])
+        out, failed = self.actor().run("open_dre_pr", {"title": "t", "edits": [
+            {"path": p, "old": "", "new": "x"} for p in ("replica-releases/" + c * 40 + ".md" for c in "abcd")]})
+        self.assertIn("at most 3 files", out)
+
+    def test_no_approval_runs_without_time_for_it(self) -> None:
+        self.actor().run("airflow", {"method": "PATCH", "path": f"/dags/{DAG}", "body": {"is_paused": True}})
+        a = act.Act(self.gh, self.state, now=lambda: NOW, airflow_session=lambda: self.af,  # type: ignore[arg-type,return-value]
+                    run=self.dre_run, time_left=lambda: 20.0)
+        self.assertIn("approve it again", a.decide("approve", "A1", APPROVER, frozenset({APPROVER})))
+        self.assertNotIn("running", self.state["act"]["pending"]["A1"])
+        self.assertEqual(self.af.calls, [])
 
     def test_a_submission_that_times_out_is_reported_as_uncertain(self) -> None:
         with mock.patch("os.path.exists", return_value=True):

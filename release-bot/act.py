@@ -62,9 +62,11 @@ DRE_MIN_S = 30
 DRE_REFUSED = frozenset({"vote", "neuron", "upgrade", "qualify", "completions"})
 # Flags the AI can't pass, aliases included: how to proceed (the code decides, through the YES and
 # DRY_RUN variables), credentials and the proposer (the deployment's), and what dre runs or talks to
-# (--ic-admin names a binary to execute; the NNS URLs say where proposals go).
+# (--ic-admin names a binary to execute; the NNS URLs say where proposals go; a Discourse URL, user or
+# API option would send the deployment's forum key elsewhere, and so might any other endpoint option).
 DRE_FLAG_RE = re.compile(r"^(-y|--no|-[a-z]*y[a-z]*)\Z|^--[\w-]*(yes|dry|simulate|key|pem|hsm|neuron|proposer|auth"
-                         r"|ic[-_]?admin|nns|registry[-_]?url)[\w-]*(=.*)?\Z", re.I)
+                         r"|ic[-_]?admin|nns|registry|url|discourse|api|endpoint|host|server|user|token)[\w-]*(=.*)?\Z",
+                         re.I)
 # Arguments naming files: dre reads or writes them even in a dry run (registry --output,
 # governance propose motion <file>), so neither flags about files nor paths are taken, and dre runs in an
 # empty directory of its own, where a bare file name finds nothing of the bot's.
@@ -77,6 +79,10 @@ MAX_RESULT_CHARS = 6000
 MAX_FILE_LINES = 150
 MAX_GREP_LINES = 60
 MAX_EDITS = 10
+MAX_PR_FILES = 3
+# Seconds one GitHub call may take (weekly.GitHub's timeout): opening a PR isn't started, and isn't
+# carried on, without time left for its next calls.
+GITHUB_CALL_S = 30
 MAX_PENDING = 10
 PENDING_TTL = dt.timedelta(hours=6)
 # An approval is the whole message, mentions aside: "approve A3" or "reject A3", nothing else, so
@@ -168,13 +174,22 @@ def run_group(cmd: list[str], timeout: float, **kw: Any) -> subprocess.Completed
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_group(proc)
             out, err = proc.communicate()
             raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+        except BaseException:
+            # Stopped another way (SIGTERM is SystemExit in the bot): the group goes too, then the stop goes on.
+            kill_group(proc)
+            proc.wait()
+            raise
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def kill_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 class ActRefused(Exception):
@@ -357,6 +372,11 @@ class Act:
         edits = args.get("edits")
         if not title or not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
             raise ActRefused(f"open_dre_pr needs a title and 1 to {MAX_EDITS} edits")
+        paths = {str(e.get("path", "")) for e in edits if isinstance(e, dict)}
+        if len(paths) > MAX_PR_FILES:
+            raise ActRefused(f"a PR edits at most {MAX_PR_FILES} files: split it")
+        # main, each file, the branch, each file again, the PR: all of it must fit in the turn.
+        self.need_time(GITHUB_CALL_S * (3 + 2 * len(paths)))
         main = self.github.get(f"{DRE_REPO}/git/ref/heads/main")
         if not main:
             raise ActRefused("dfinity/dre has no main branch")
@@ -392,8 +412,10 @@ class Act:
         n = self.next_id("pr")
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40]
         branch = f"{PR_BRANCH_PREFIX}{n}-{slug}"
+        self.need_time(GITHUB_CALL_S * (2 + len(changed)))
         self.github.send("POST", f"{DRE_REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": main_sha})
         for path, text in changed.items():
+            self.need_time(GITHUB_CALL_S * 2, f"the branch {branch} is left without a PR")
             blob = files[path][1]
             self.github.send("PUT", f"{DRE_REPO}/contents/{path}", {
                 "message": title, "branch": branch,
@@ -429,6 +451,12 @@ class Act:
         return {**queued, "dry_run": dry}
 
     # ---- helpers -------------------------------------------------------------------------------
+    def need_time(self, seconds: float, partway: str = "") -> None:
+        """Refuse when the turn hasn't `seconds` left: what's started must finish inside Open Agents' lease."""
+        if self.time_left() < seconds:
+            raise ActRefused("not enough time left in this turn" + (f"; {partway}" if partway else "")
+                             + ": ask again")
+
     def default_airflow(self) -> airflow.Airflow | None:
         creds = airflow.read_credentials()
         return airflow.Airflow(*creds) if creds else None
@@ -528,6 +556,8 @@ class Act:
             return f"There's no change {pid} waiting (they expire after {int(PENDING_TTL.total_seconds() // 3600)} hours)."
         if item.get("running"):
             return f"{pid} was already approved and started; check its result before asking again."
+        if verb == "approve" and self.time_left() < DRE_TIMEOUT_S:
+            return f"Not enough time left in this turn to run {pid} safely; approve it again in a minute."
         if verb == "reject":
             pending.pop(pid)
             return f"Rejected {pid}: {item['summary']}. Nothing changed."
