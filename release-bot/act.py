@@ -43,19 +43,24 @@ DRE_REPO = "repos/dfinity/dre"
 # repository runs its own workflows and tests with the repository's secrets.
 PR_PATHS = tuple(p.strip() for p in os.environ.get(
     "RELEASE_BOT_PR_PATHS",
-    "release-index.yaml,feature-builds.yaml,feature-owners.yaml,cordoned_features.yaml,replica-releases/*",
+    "release-index.yaml,feature-builds.yaml,feature-owners.yaml,cordoned_features.yaml,"
+    "replica-releases/[0-9a-f]*.md,hostos-releases/[0-9a-f]*.md",
 ).split(",") if p.strip())
 PR_BRANCH_PREFIX = "release-bot/agent-"
 # The Airflow DAGs the airflow tool reaches: the IC OS rollouts.
 AIRFLOW_DAGS = tuple(p.strip() for p in os.environ.get(
     "RELEASE_BOT_AIRFLOW_DAGS", "rollout_ic_os_to_mainnet_*").split(",") if p.strip())
+# A release notes file: a 40-character commit and .md, nothing that a build could pick up.
+NOTES_FILE_RE = re.compile(r"^(replica|hostos)-releases/[0-9a-f]{40}\.md\Z")
 DRE_BIN = os.environ.get("RELEASE_BOT_DRE", "/usr/local/bin/dre")
 DRE_TIMEOUT_S = 300
 # dre subcommands the bot never runs: voting, moving ICP, updating itself, testnet qualification.
 DRE_REFUSED = frozenset({"vote", "neuron", "upgrade", "qualify", "completions"})
-# Flags the AI can't pass: how to proceed (the code decides) and credentials (the deployment's).
-DRE_FLAG_RE = re.compile(r"^(-y|--yes|--dry[-_]?run|--simulate|--no|--private-key-pem|--pem|--key|--private-key"
-                         r"|--hsm[-_].*|--neuron[-_]id|--auth.*|--yes=.*|--dry[-_]?run=.*)(=.*)?\Z")
+# Flags the AI can't pass, aliases included: how to proceed (the code decides, through the YES and
+# DRY_RUN variables), credentials and the proposer (the deployment's), and what dre runs or talks to
+# (--ic-admin names a binary to execute; the NNS URLs say where proposals go).
+DRE_FLAG_RE = re.compile(r"^(-y|--no|-[a-z]*y[a-z]*)\Z|^--[\w-]*(yes|dry|simulate|key|pem|hsm|neuron|proposer|auth"
+                         r"|ic[-_]?admin|nns|registry[-_]?url)[\w-]*(=.*)?\Z", re.I)
 MAX_DRE_ARGS = 40
 MAX_ARG_CHARS = 300
 MAX_RESULT_CHARS = 6000
@@ -64,7 +69,10 @@ MAX_GREP_LINES = 60
 MAX_EDITS = 10
 MAX_PENDING = 10
 PENDING_TTL = dt.timedelta(hours=6)
-APPROVAL_RE = re.compile(r"\b(approve|reject)\s+(A\d{1,6})\b", re.I)
+# An approval is the whole message, mentions aside: "approve A3" or "reject A3", nothing else, so
+# "do not approve A3" or "should I approve A3?" are not approvals.
+APPROVAL_RE = re.compile(r"^(approve|reject)\s+(A\d{1,6})[.!]?\Z", re.I)
+MENTION_RE = re.compile(r"<@[^>]*>|@\[[^\]]*\]\([^)]*\)|@Release[ _-]?Agent\b|@[AM]-\d+", re.I)
 PENDING_ID_RE = re.compile(r"^A\d{1,6}\Z")
 
 TOOLS: list[dict[str, Any]] = [
@@ -187,9 +195,13 @@ def dre_args(args: Any) -> list[str]:
     out = [str(a) for a in args]
     if any(len(a) > MAX_ARG_CHARS or "\n" in a or "\0" in a for a in out):
         raise ActRefused(f"each dre argument is one line of at most {MAX_ARG_CHARS} characters")
-    sub = next((a for a in out if not a.startswith("-")), "")
-    if sub in DRE_REFUSED:
-        raise ActRefused(f"dre {sub} is refused: the bot never votes, moves funds, updates itself or qualifies")
+    # The command comes first: with a global option first, its value could pass for the command.
+    if out[0].startswith("-"):
+        raise ActRefused("put the dre command first (e.g. [\"subnet\", \"replace\", ...]), options after it")
+    refused = DRE_REFUSED & {a.lower() for a in out}
+    if refused:
+        raise ActRefused(f"dre {sorted(refused)[0]} is refused: the bot never votes, moves funds, updates itself "
+                         "or qualifies")
     bad = [a for a in out if DRE_FLAG_RE.match(a)]
     if bad:
         raise ActRefused(f"{plain(bad[0], 40)} is the code's to set, not yours: leave it out")
@@ -221,7 +233,7 @@ class Toolbox:
 
 def parse_approval(text: str) -> tuple[str, str] | None:
     """("approve" or "reject", "A3") when the message is an approval, else None."""
-    m = APPROVAL_RE.search(text or "")
+    m = APPROVAL_RE.match(" ".join(MENTION_RE.sub(" ", text or "").split()))
     return (m.group(1).lower(), m.group(2).upper()) if m else None
 
 
@@ -309,7 +321,7 @@ class Act:
             if not isinstance(e, dict):
                 raise ActRefused("each edit is an object with path, old and new")
             path = repo_path(e.get("path"))
-            if not path_allowed(path):
+            if not path_allowed(path) or (path.endswith(".md") and not NOTES_FILE_RE.match(path)):
                 raise ActRefused(f"{path} isn't one of the files I may edit ({', '.join(PR_PATHS)})")
             if path not in files:
                 files[path] = self.read_main(path, main_sha)
@@ -396,8 +408,11 @@ class Act:
     def dre(self, argv: list[str], submit: bool) -> dict[str, Any]:
         if not os.path.exists(DRE_BIN):
             raise ActRefused(f"the dre CLI isn't installed here ({DRE_BIN})")
+        # How to proceed goes in dre's own variables: in v0.8.1 --yes and --dry-run are options of
+        # the commands that submit, not of dre itself, and other commands ignore the variables.
         env = {k: v for k, v in os.environ.items() if k not in ("YES", "DRY_RUN")}
-        cmd = [DRE_BIN, "--yes" if submit else "--dry-run", *argv]
+        env["YES" if submit else "DRY_RUN"] = "true"
+        cmd = [DRE_BIN, *argv]
         proc = self.run_proc(cmd, capture_output=True, text=True, timeout=DRE_TIMEOUT_S,
                              stdin=subprocess.DEVNULL, env=env, check=False)
         output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")

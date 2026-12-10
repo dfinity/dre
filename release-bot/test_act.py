@@ -85,8 +85,11 @@ class ActTest(unittest.TestCase):
         self.af = FakeAirflow()
         self.ran: list[list[str]] = []
 
+        self.envs: list[dict[str, str]] = []
+
         def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             self.ran.append(cmd)
+            self.envs.append(kw["env"])
             return done(cmd, **kw)
         self.dre_run = run
 
@@ -130,6 +133,11 @@ class ActTest(unittest.TestCase):
         self.assertIn("2:   - rc_name: rc--2026-12-10_10-40", out)
         self.assertNotIn("4: ", out)
 
+    def test_release_notes_files_can_be_added(self) -> None:
+        path = "replica-releases/" + "e" * 40 + ".md"
+        out, failed = self.actor().run("open_dre_pr", {"title": "notes", "edits": [{"path": path, "old": "", "new": "x"}]})
+        self.assertFalse(failed, out)
+
     def test_a_pr_removing_todays_rc_opens_at_once(self) -> None:
         a = self.actor()
         out, failed = a.run("open_dre_pr", {"title": "Use tomorrow's RC instead of rc--2026-12-10_10-40",
@@ -145,7 +153,9 @@ class ActTest(unittest.TestCase):
         self.assertFalse(any("merge" in p for _, p, _ in self.gh.sent))  # opened, never merged
 
     def test_prs_only_edit_data_files(self) -> None:
-        for path in (".github/workflows/main.yaml", "release-bot/act.py", "CODEOWNERS", "../x"):
+        for path in (".github/workflows/main.yaml", "release-bot/act.py", "CODEOWNERS", "../x",
+                     "replica-releases/BUILD.bazel", "replica-releases/x.py", "replica-releases/abc.md",
+                     "hostos-releases/" + "a" * 40 + ".md.py"):
             out, failed = self.actor().run("open_dre_pr", {"title": "t", "edits": [{"path": path, "old": "", "new": "x"}]})
             self.assertTrue(failed, path)
         self.assertEqual(self.gh.sent, [])
@@ -173,7 +183,10 @@ class ActTest(unittest.TestCase):
         with mock.patch("os.path.exists", return_value=True):
             out, failed = self.actor().run("dre", {"args": ["subnet", "replace", "--id", "pae4o"]})
         self.assertFalse(failed, out)
-        self.assertEqual(self.ran, [[act.DRE_BIN, "--dry-run", "subnet", "replace", "--id", "pae4o"]])
+        self.assertEqual(self.ran, [[act.DRE_BIN, "subnet", "replace", "--id", "pae4o"]])
+        # dre v0.8.1 takes --dry-run per command, not before it: the variable works for any command.
+        self.assertEqual(self.envs[0]["DRY_RUN"], "true")
+        self.assertNotIn("YES", self.envs[0])
 
     def test_dre_submit_queues_the_real_run(self) -> None:
         with mock.patch("os.path.exists", return_value=True):
@@ -183,11 +196,16 @@ class ActTest(unittest.TestCase):
             b = self.actor()
             b.decide("approve", "A1", APPROVER, frozenset({APPROVER}))
             self.assertIn("it worked", b.execute("A1"))
-        self.assertEqual(self.ran[-1], [act.DRE_BIN, "--yes", "subnet", "replace", "--id", "pae4o"])
+        self.assertEqual(self.ran[-1], [act.DRE_BIN, "subnet", "replace", "--id", "pae4o"])
+        self.assertEqual(self.envs[-1]["YES"], "true")
+        self.assertNotIn("DRY_RUN", self.envs[-1])
 
     def test_dre_refuses_votes_funds_and_its_own_flags(self) -> None:
         for args in (["vote"], ["neuron", "top-up"], ["upgrade"], ["--yes", "get"], ["get", "--dry-run"],
-                     ["get", "--private-key-pem=/x"], ["get", "--neuron-id", "1"], ["get", "--hsm-pin", "1"]):
+                     ["get", "--private-key-pem=/x"], ["get", "--neuron-id", "1"], ["get", "--hsm-pin", "1"],
+                     ["get", "--neuron", "1"], ["get", "--proposer=1"], ["get", "--ic-admin", "/bin/sh"],
+                     ["get", "--nns-urls", "https://elsewhere"], ["--network", "mainnet", "vote"],
+                     ["proposals", "vote"], ["get", "-y"]):
             out, failed = self.actor().run("dre", {"args": args})
             self.assertTrue(failed, args)
         self.assertEqual(self.ran, [])
@@ -216,9 +234,12 @@ class ActTest(unittest.TestCase):
         self.assertEqual(len(self.af.calls), 1)
 
     def test_approvals_are_read_from_the_message(self) -> None:
-        self.assertEqual(act.parse_approval("@Release Agent approve a3 please"), ("approve", "A3"))
+        self.assertEqual(act.parse_approval("@Release Agent approve a3"), ("approve", "A3"))
         self.assertEqual(act.parse_approval("Reject A12"), ("reject", "A12"))
-        self.assertIsNone(act.parse_approval("can you approve this?"))
+        self.assertEqual(act.parse_approval("@[Release Agent](A-0236381470000002) approve A3."), ("approve", "A3"))
+        for text in ("can you approve this?", "@Release Agent do not approve A1", "@Release Agent should I approve A1?",
+                     "@Release Agent please approve A1 and A2", "approve A1 then pause the dag"):
+            self.assertIsNone(act.parse_approval(text), text)
 
     def test_no_tool_shares_a_lookups_name(self) -> None:
         import lookups
