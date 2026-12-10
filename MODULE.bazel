@@ -184,6 +184,15 @@ http_archive(
     build_file = "@//3rdparty:BUILD.dfx.bazel",
 )
 
+# DRE's dre CLI for the release bot's open tools (//release-bot:oci_image). Published for x86_64 Linux only;
+# the sha256 is the release asset's digest on GitHub.
+http_file(
+    name = "dre_linux_x86_64",
+    sha256 = "8adb131d77c86e51256ee83798781ea456e202be23fb0367d54cb6782fed931a",
+    url = "https://github.com/dfinity/dre/releases/download/v0.8.1/dre-x86_64-unknown-linux",
+    executable = True,
+)
+
 IC_REPO_VERSION = "89cc1c20223532c900b94de5bc6bd8cbde278797"
 
 http_archive(

@@ -63,6 +63,10 @@ class NotesPR:
         return f"{NOTES_DIRS[self.os_kind]}/{self.version}.md"
 
 
+# The bot's own branches (the base PR, the open tools' PRs): never the release controller's notes.
+BOT_BRANCHES = "release-bot/"
+
+
 def open_notes_prs(gh: GitHub) -> list[NotesPR]:
     """The release controller's open notes PRs against main."""
     rows = gh.get(f"{DRE_REPO}/pulls?state=open&base=main&per_page=100") or []
@@ -71,6 +75,8 @@ def open_notes_prs(gh: GitHub) -> list[NotesPR]:
         m = TITLE_RE.match(str(p.get("title", "")))
         if not m or (p.get("user") or {}).get("login") != AUTHOR:
             continue
+        if str((p.get("head") or {}).get("ref", "")).startswith(BOT_BRANCHES):
+            continue  # opened by the bot itself (act.py), whatever its title: never merged without approval
         found.append(NotesPR(int(p["number"]), str(p["html_url"]), m.group(1), m.group(2),
                              str((p.get("head") or {}).get("sha", ""))))
     return found
