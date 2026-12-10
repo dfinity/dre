@@ -14,6 +14,7 @@ from typing import Any
 from unittest import mock
 
 import act
+import notes
 import release_bot
 import think
 from test_base import OPERATOR
@@ -159,6 +160,24 @@ class ActTest(unittest.TestCase):
         self.assertTrue(put["branch"].startswith(act.PR_BRANCH_PREFIX))
         self.assertFalse(any("merge" in p for _, p, _ in self.gh.sent))  # opened, never merged
 
+    def test_no_pr_passes_for_release_notes(self) -> None:
+        title = "chore(release): Elect version " + "e" * 40 + " as GuestOS candidate for rollout"
+        self.assertTrue(notes.TITLE_RE.match(title))
+        out, failed = self.actor().run("open_dre_pr", {"title": title, "edits": [
+            {"path": "replica-releases/" + "e" * 40 + ".md", "old": "", "new": "x"}]})
+        self.assertTrue(failed)
+        self.assertIn("release notes PR title", out)
+        self.assertEqual(self.gh.sent, [])
+
+    def test_the_notes_step_skips_the_bots_own_branches(self) -> None:
+        title = "chore(release): Elect version " + "e" * 40 + " as GuestOS candidate for rollout"
+        rows = [{"number": n, "html_url": f"u{n}", "title": title, "user": {"login": notes.AUTHOR},
+                 "head": {"sha": "s", "ref": ref}}
+                for n, ref in ((1, "release-bot/agent-1-x"), (2, "rc-notes-" + "e" * 8))]
+        gh = mock.Mock()
+        gh.get.return_value = rows
+        self.assertEqual([p.number for p in notes.open_notes_prs(gh)], [2])
+
     def test_prs_only_edit_data_files(self) -> None:
         for path in (".github/workflows/main.yaml", "release-bot/act.py", "CODEOWNERS", "../x",
                      "replica-releases/BUILD.bazel", "replica-releases/x.py", "replica-releases/abc.md",
@@ -214,7 +233,9 @@ class ActTest(unittest.TestCase):
                      ["get", "--nns-urls", "https://elsewhere"], ["--network", "mainnet", "vote"],
                      ["proposals", "vote"], ["get", "-y"],
                      ["proposals", "--forum-post-link", "discourse", "--discourse-api-url", "https://elsewhere"],
-                     ["proposals", "--discourse-api-user=x"], ["get", "--api-token", "t"]):
+                     ["proposals", "--discourse-api-user=x"], ["get", "--api-token", "t"],
+                     ["node-metrics", "--trustworthy", "--wallet", "aaaaa-aa", "0"], ["some-new-command"],
+                     ["vote", "--help"]):
             out, failed = self.actor().run("dre", {"args": args})
             self.assertTrue(failed, args)
         self.assertEqual(self.ran, [])

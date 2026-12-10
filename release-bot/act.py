@@ -38,6 +38,7 @@ import urllib.parse
 from typing import Any, Callable
 
 import airflow
+import notes
 import weekly
 
 DRE_REPO = "repos/dfinity/dre"
@@ -58,8 +59,16 @@ DRE_BIN = os.environ.get("RELEASE_BOT_DRE", "/usr/local/bin/dre")
 DRE_TIMEOUT_S = 180
 # Less than this left in the turn, and dre isn't started: it might not finish before the turn ends.
 DRE_MIN_S = 30
-# dre subcommands the bot never runs: voting, moving ICP, updating itself, testnet qualification.
-DRE_REFUSED = frozenset({"vote", "neuron", "upgrade", "qualify", "completions"})
+# The dre commands the bot runs (v0.8.1), by what they do: they only read, or they submit proposals through
+# dre's submitter, which honours DRY_RUN and YES. Anything else is refused, not only what's known to be
+# dangerous: vote, neuron (moving ICP), upgrade, qualify, and node-metrics, whose --wallet makes signed
+# calls at once, dry run or not.
+DRE_READ_COMMANDS = frozenset({"get", "registry", "proposals", "node-rewards", "engine-versions", "der-to-principal"})
+DRE_PROPOSAL_COMMANDS = frozenset({"subnet", "nodes", "network", "propose", "firewall", "api-boundary-nodes",
+                                   "host-os", "update-default-subnets", "update-unassigned-nodes", "version",
+                                   "governance"})
+DRE_COMMANDS = DRE_READ_COMMANDS | DRE_PROPOSAL_COMMANDS
+DRE_REFUSED = frozenset({"vote", "neuron", "upgrade", "qualify", "completions", "node-metrics"})
 # Flags the AI can't pass, aliases included: how to proceed (the code decides, through the YES and
 # DRY_RUN variables), credentials and the proposer (the deployment's), and what dre runs or talks to
 # (--ic-admin names a binary to execute; the NNS URLs say where proposals go; a Discourse URL, user or
@@ -142,7 +151,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "dre",
         "description": "Run DRE's `dre` CLI (e.g. [\"get\", \"subnet\", \"--help\"], [\"proposals\", \"pending\"], "
-                       "[\"subnet\", \"replace\", ...]). It always runs as a dry run first and you get its output: "
+                       "[\"subnet\", \"replace\", ...]), commands that read or submit proposals only: "
+                       f"{', '.join(sorted(DRE_COMMANDS))}. It always runs as a dry run first and you get its output: "
                        "what it would submit. With submit=true, the real run is also queued for a DRE approver "
                        "(it submits NNS proposals with DRE's neuron; DRE still votes). Never pass --yes, "
                        "--dry-run or credentials. vote, neuron, upgrade and qualify are refused.",
@@ -241,10 +251,12 @@ def dre_args(args: Any) -> list[str]:
     # The command comes first: with a global option first, its value could pass for the command.
     if out[0].startswith("-"):
         raise ActRefused("put the dre command first (e.g. [\"subnet\", \"replace\", ...]), options after it")
+    if out[0] not in DRE_COMMANDS:
+        raise ActRefused(f"dre {plain(out[0], 40)} isn't one of the commands I run: {', '.join(sorted(DRE_COMMANDS))}")
     refused = DRE_REFUSED & {a.lower() for a in out}
     if refused:
-        raise ActRefused(f"dre {sorted(refused)[0]} is refused: the bot never votes, moves funds, updates itself "
-                         "or qualifies")
+        raise ActRefused(f"dre {sorted(refused)[0]} is refused: the bot never votes, moves funds, updates itself, "
+                         "qualifies or calls wallets")
     bad = [a for a in out if DRE_FLAG_RE.match(a)]
     if bad:
         raise ActRefused(f"{plain(bad[0], 40)} is the code's to set, not yours: leave it out")
@@ -369,6 +381,8 @@ class Act:
         if not self.github.token:
             raise ActRefused("I have no GitHub token, so I can't open PRs")
         title = plain(args.get("title") or "", 120).strip()
+        if notes.TITLE_RE.match(title):
+            raise ActRefused("that's a release notes PR title, which the notes step would merge: use another")
         edits = args.get("edits")
         if not title or not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
             raise ActRefused(f"open_dre_pr needs a title and 1 to {MAX_EDITS} edits")
