@@ -160,6 +160,9 @@ ACT = os.environ.get("RELEASE_BOT_ACT", "0") == "1"
 APPROVERS = frozenset(m.strip() for m in os.environ.get("RELEASE_BOT_APPROVERS", "").split(",") if m.strip())
 # AI calls for one message with the open tools: reading, then changing, take more steps than lookups alone.
 ACT_STEPS = 10
+# Seconds of a turn the open tools may use, from agentBeginTurn: Open Agents' lease on a turn is 15 minutes,
+# and the AI's calls, the replies and the journal need the rest. Past it, tools refuse and the AI answers.
+ACT_TURN_BUDGET_S = 540
 # Not while the next batch starts this soon: replacing the run takes a few minutes.
 RESCHEDULE_CLEAR = dt.timedelta(minutes=15)
 # A new run whose plan hasn't checked out after this long is cancelled; the old run goes on.
@@ -429,7 +432,9 @@ class Bot:
     # The open tools' record for the message being worked out (ACT): what they did and queued.
     actor: act.Act | None = None
     # How the dre CLI is run (act.Act's run); tests pass their own.
-    dre_run: Callable[..., Any] = subprocess.run
+    dre_run: Callable[..., Any] = act.run_group
+    # When this turn began (clock seconds), for the open tools' share of it (ACT_TURN_BUDGET_S).
+    turn_began: float | None = None
     # A stop (SIGTERM) that came while claiming or ending a turn, held until that call is done.
     stop_pending: bool = False
     shield: int = 0
@@ -1000,10 +1005,18 @@ class Bot:
                                     think.parse_choice, think.parse_text_answer)
         m = m or {}
         self.actor = act.Act(self.github, self.state, now=self.now, airflow_session=self.act_airflow,
-                             run=self.dre_run, asked_by=str(m.get("author", "")), message=str(m.get("id", "")))
+                             run=self.dre_run, asked_by=str(m.get("author", "")), message=str(m.get("id", "")),
+                             time_left=self.act_time_left)
         return self.lookup_loop(act.Toolbox(look, self.actor), think.system_prompt(facts, rules) + "\n\n" + act.PROMPT,
                                 text, think.ANSWER_TOOL, think.parse_choice, think.parse_text_answer,
-                                tools=[*lookups.TOOLS, *act.TOOLS], steps=ACT_STEPS)
+                                tools=[*lookups.TOOLS, *act.TOOLS], steps=ACT_STEPS,
+                                out_of_time=lambda: self.act_time_left() <= 0)
+
+    def act_time_left(self) -> float:
+        """Seconds the open tools may still use in this turn (all of the budget outside a turn, in tests)."""
+        if self.turn_began is None:
+            return float(ACT_TURN_BUDGET_S)
+        return ACT_TURN_BUDGET_S - (self.clock() - self.turn_began)
 
     def act_airflow(self) -> airflow.Airflow | None:
         """An Airflow session for the open tools, with the bot's login; None without one."""
@@ -1200,13 +1213,15 @@ class Bot:
 
     def lookup_loop(self, look: lookups.Lookups | act.Toolbox, system: str, text: str, answer_tool: dict[str, Any],
                     parse: Callable[[Any], dict[str, Any]], parse_text: Callable[[str], dict[str, Any]],
-                    tools: list[dict[str, Any]] | None = None, steps: int = 0) -> dict[str, Any]:
+                    tools: list[dict[str, Any]] | None = None, steps: int = 0,
+                    out_of_time: Callable[[], bool] | None = None) -> dict[str, Any]:
         """Lookups (or `tools`, run by `look`), then the `answer_tool`: at most `steps` AI calls, the last
         one must answer. `parse` checks the tool's input; `parse_text` reads an answer given as text instead."""
         steps = steps or think.MAX_STEPS
         messages: list[dict[str, Any]] = [{"role": "user", "content": think.quoted(text)}]
         for step in range(steps):
-            final = step == steps - 1
+            # Out of time, this call is the last: the AI answers with what it has.
+            final = step == steps - 1 or bool(out_of_time and out_of_time())
             self.chat_calls += 1  # counted before the call: a failed one may still be metered
             blocks = self.think_chat(think.chat_request(system, messages, tools or lookups.TOOLS, final, answer_tool))
             uses = [b for b in blocks if b.get("type") == "tool_use"]
@@ -1778,7 +1793,7 @@ class Bot:
         the change runs, so a crash in between never runs it twice (it's left for DRE to check)."""
         who = str(m.get("author", "?"))
         actor = act.Act(self.github, self.state, now=self.now, airflow_session=self.act_airflow, run=self.dre_run,
-                        asked_by=who, message=str(m.get("id", "")))
+                        asked_by=who, message=str(m.get("id", "")), time_left=self.act_time_left)
         answer = actor.decide(verb, pid, who, APPROVERS)
         if answer:
             if answer.startswith("Rejected"):
@@ -2262,6 +2277,7 @@ class Bot:
             return min(interval, 900)
         with self.shielded():  # a stop waits until it's known whether the turn is ours
             begin = self.call(OPEN_AGENTS, "agentBeginTurn")
+        self.turn_began = self.clock()
         if not begin.get("ok"):
             self.log(f"Open Agents declined the turn: {begin.get('message', '')}")
             if "already claimed" in str(begin.get("message", "")):

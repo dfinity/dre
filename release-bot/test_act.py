@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import os
 import subprocess
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import act
 import release_bot
+import think
 from test_base import OPERATOR
 from test_lookups import BotHarness, chat, use
 
@@ -86,10 +91,12 @@ class ActTest(unittest.TestCase):
         self.ran: list[list[str]] = []
 
         self.envs: list[dict[str, str]] = []
+        self.timeouts: list[float] = []
 
         def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             self.ran.append(cmd)
             self.envs.append(kw["env"])
+            self.timeouts.append(kw["timeout"])
             return done(cmd, **kw)
         self.dre_run = run
 
@@ -237,6 +244,53 @@ class ActTest(unittest.TestCase):
         self.assertIn('dre ["subnet", "replace", "--id", "a b"]', a.queued_text())  # each argument's bounds
         self.assertEqual(sorted(self.state["act"]["pending"]), ["A1", "A2"])  # the refused one took no id
 
+    def test_a_timeout_kills_the_whole_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "child"
+            # A child that outlives its parent, like the ic-admin dre starts.
+            cmd = ["sh", "-c", f"sleep 30 & echo $! > {pidfile}; wait"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                act.run_group(cmd, timeout=1)
+            child = int(pidfile.read_text())
+            for _ in range(50):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the child survived the timeout")
+
+    def test_a_submission_that_times_out_is_reported_as_uncertain(self) -> None:
+        with mock.patch("os.path.exists", return_value=True):
+            self.actor().run("dre", {"args": ["subnet", "replace", "--id", "pae4o"], "submit": True})
+
+            def slow(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            self.dre_run = slow
+            a = self.actor()
+            a.decide("approve", "A1", APPROVER, frozenset({APPROVER}))
+            text = a.execute("A1")
+        self.assertIn("may or may not have submitted", text)
+        self.assertEqual(self.state["act"]["pending"], {})  # never run again by itself
+
+    def test_tools_stop_when_the_turn_runs_out(self) -> None:
+        a = act.Act(self.gh, self.state, now=lambda: NOW, airflow_session=lambda: self.af,  # type: ignore[arg-type,return-value]
+                    run=self.dre_run, time_left=lambda: 0.0)
+        out, failed = a.run("airflow", {"method": "GET", "path": f"/dags/{DAG}"})
+        self.assertTrue(failed)
+        self.assertIn("no time left", out)
+        self.assertEqual(self.af.calls, [])
+        b = act.Act(self.gh, self.state, now=lambda: NOW, run=self.dre_run, time_left=lambda: 10.0)  # type: ignore[arg-type]
+        with mock.patch("os.path.exists", return_value=True):
+            out, failed = b.run("dre", {"args": ["get", "subnet"]})
+        self.assertIn("not enough time", out)
+        self.assertEqual(self.ran, [])
+        c = act.Act(self.gh, self.state, now=lambda: NOW, run=self.dre_run, time_left=lambda: 60.0)  # type: ignore[arg-type]
+        with mock.patch("os.path.exists", return_value=True):
+            c.run("dre", {"args": ["get", "subnet"]})
+        self.assertEqual(self.timeouts, [60.0])  # the turn's time left, not the full DRE_TIMEOUT_S
+
     def test_only_approvers_approve(self) -> None:
         self.actor().run("airflow", {"method": "PATCH", "path": f"/dags/{DAG}", "body": {"is_paused": True}})
         a = self.actor()
@@ -333,6 +387,17 @@ class BotActTest(BotHarness):
             self.assertTrue(release_bot.may_instruct({"author": APPROVER, "text": "@Release Agent approve A1"}))
             self.assertFalse(release_bot.may_instruct({"author": APPROVER, "text": "@Release Agent pause the dag"}))
             self.assertTrue(release_bot.may_instruct({"author": OPERATOR, "text": "anything"}))
+
+    def test_out_of_time_the_ai_answers_at_once(self) -> None:
+        self.script = [chat(use("tu1", "rollouts")), chat(use("tu2", "answer", action="none", reply="ok"))]
+        bot = self.act_bot()
+        bot.turn_began = bot.clock() - release_bot.ACT_TURN_BUDGET_S + 100  # time for a step, not for more
+        later = bot.turn_began + release_bot.ACT_TURN_BUDGET_S + 1
+        clocks = iter([bot.turn_began + 10, later, later, later])
+        bot.clock = lambda: next(clocks)
+        self.assertEqual(self.ask(bot, "retry batch 11"), "ok")
+        self.assertEqual(len(self.requests), 2)  # out of time after the first step: the second is the last
+        self.assertEqual(self.requests[1]["messages"][-1]["content"][-1]["text"], think.LAST_STEP_TEXT)
 
     def test_without_act_the_tools_are_not_offered(self) -> None:
         with mock.patch.object(release_bot, "ACT", False):

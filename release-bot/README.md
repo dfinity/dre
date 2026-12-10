@@ -127,7 +127,8 @@ The actions below cover what was foreseen; everything else used to end in "DRE h
 - **Shown whole.** The approver reads the whole call as JSON, never a shortened summary: a change too long to show (over 1500 characters) or with an `@` in it is refused, not cut.
 - **Approvers.** An approver's `approve A3` is handled even when they aren't an operator; anything else they write is answered like anyone's. PRs never touch code, CI or build files: a PR branch in this repository runs its own workflows with the repository's secrets. Airflow is reached on the rollout DAGs only, and never with DELETE.
 - **Who.** The tools are offered for operators' instructions only (`RELEASE_BOT_OPERATORS`), never while watching the channel. Each PR opened and each change queued, approved or rejected is journaled with who asked.
-- **Budget.** An instruction may take up to 10 AI calls with the tools (5 without).
+- **Budget.** An instruction may take up to 10 AI calls with the tools (5 without). The tools share 9 minutes of each turn (Open Agents' lease on a turn is 15): past that they refuse and the AI answers with what it has. A `dre` run gets at most 3 minutes, or what's left of the turn if less, and isn't started with under 30 seconds left.
+- **Timeouts.** `dre` runs in a process group of its own, and a timeout kills the whole group, ic-admin included. A submission stopped that way is reported as uncertain (check the NNS before asking again) and is never run again by itself.
 
 The `dre` CLI (v0.8.1) ships in the x86_64 image at `/usr/local/bin/dre` (`RELEASE_BOT_DRE`); there's no arm64 build, and there the tool says it isn't installed. Submitting needs a neuron in the deployment (`PRIVATE_KEY_PEM` and the neuron id, as for `dre` anywhere); without one, only dry runs work.
 
