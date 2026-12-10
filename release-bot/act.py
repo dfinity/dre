@@ -32,6 +32,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import urllib.parse
 from typing import Any, Callable
 
@@ -61,6 +62,12 @@ DRE_REFUSED = frozenset({"vote", "neuron", "upgrade", "qualify", "completions"})
 # (--ic-admin names a binary to execute; the NNS URLs say where proposals go).
 DRE_FLAG_RE = re.compile(r"^(-y|--no|-[a-z]*y[a-z]*)\Z|^--[\w-]*(yes|dry|simulate|key|pem|hsm|neuron|proposer|auth"
                          r"|ic[-_]?admin|nns|registry[-_]?url)[\w-]*(=.*)?\Z", re.I)
+# Arguments naming files: dre reads or writes them even in a dry run (registry --output,
+# governance propose motion <file>), so neither flags about files nor paths are taken, and dre runs in an
+# empty directory of its own, where a bare file name finds nothing of the bot's.
+DRE_FILE_FLAG_RE = re.compile(r"^--?[\w-]*(file|output|path|dir|out|cache|config)[\w-]*(=.*)?\Z|^-o\Z", re.I)
+# What the approver reads must be the whole call: anything longer is refused, never cut short.
+MAX_CHANGE_CHARS = 1500
 MAX_DRE_ARGS = 40
 MAX_ARG_CHARS = 300
 MAX_RESULT_CHARS = 6000
@@ -205,19 +212,32 @@ def dre_args(args: Any) -> list[str]:
     bad = [a for a in out if DRE_FLAG_RE.match(a)]
     if bad:
         raise ActRefused(f"{plain(bad[0], 40)} is the code's to set, not yours: leave it out")
+    files = [a for a in out if DRE_FILE_FLAG_RE.match(a) or a in (".", "..") or a.startswith("~")
+             or ("/" in a.split("=", 1)[-1] and not a.split("=", 1)[-1].startswith("https://"))]
+    if files:
+        raise ActRefused(f"{plain(files[0], 60)} names a file: dre runs without files here (links are https://)")
     return out
 
 
 def summary_of(tool: str, args: dict[str, Any]) -> str:
-    """What the approver reads: the call itself, not the AI's words about it (those go in `why`)."""
+    """What the approver reads: the whole call, losslessly (JSON keeps each argument's bounds), not the
+    AI's words about it (those go in `why`). A call too long to show, or with an @ (a mention when
+    posted), is refused rather than shown in part."""
     if tool == "airflow":
-        body = json.dumps(args.get("body") or {}, separators=(",", ":"), sort_keys=True)
-        return f"Airflow {args['method']} {args['path']} {plain(body, 400)}"
-    if tool == "merge_dre_pr":
-        return f"merge dfinity/dre#{args['number']} ({plain(args.get('title', ''), 120)}) at {str(args['sha'])[:8]}"
-    if tool == "dre":
-        return "dre " + plain(" ".join(args["args"]), 600)
-    return tool
+        text = f"Airflow {args['method']} {args['path']} " + json.dumps(args.get("body") or {}, ensure_ascii=False,
+                                                                       separators=(",", ":"), sort_keys=True)
+    elif tool == "merge_dre_pr":
+        text = f"merge dfinity/dre#{args['number']} at {args['sha']} ({plain(args.get('title', ''), 120)})"
+    elif tool == "dre":
+        text = "dre " + json.dumps(args["args"], ensure_ascii=False)
+    else:
+        text = tool
+    if len(text) > MAX_CHANGE_CHARS:
+        raise ActRefused(f"the change is too long to show the approver whole ({len(text)} characters, at most "
+                         f"{MAX_CHANGE_CHARS}): split it")
+    if "@" in text:
+        raise ActRefused("the change has an @, which would mention someone when shown: leave it out")
+    return text
 
 
 class Toolbox:
@@ -413,8 +433,9 @@ class Act:
         env = {k: v for k, v in os.environ.items() if k not in ("YES", "DRY_RUN")}
         env["YES" if submit else "DRY_RUN"] = "true"
         cmd = [DRE_BIN, *argv]
-        proc = self.run_proc(cmd, capture_output=True, text=True, timeout=DRE_TIMEOUT_S,
-                             stdin=subprocess.DEVNULL, env=env, check=False)
+        with tempfile.TemporaryDirectory(prefix="dre-") as cwd:
+            proc = self.run_proc(cmd, capture_output=True, text=True, timeout=DRE_TIMEOUT_S, cwd=cwd,
+                                 stdin=subprocess.DEVNULL, env=env, check=False)
         output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
         # The end says what happened: keep that, not the start.
         tail = output[-(MAX_RESULT_CHARS - 200):]
@@ -439,10 +460,10 @@ class Act:
         pending = self.pending()
         if len(pending) >= MAX_PENDING:
             raise ActRefused(f"{MAX_PENDING} changes already wait for approval; they need approving or rejecting first")
+        summary = summary_of(tool, args)  # refuses before an id is taken
         pid = f"A{self.next_id('change')}"
         item = {"tool": tool, "args": args, "why": plain(why or "", 300), "by": self.asked_by,
-                "message": self.message, "at": self.now().isoformat()}
-        item["summary"] = summary_of(tool, args)
+                "message": self.message, "at": self.now().isoformat(), "summary": summary}
         pending[pid] = item
         self.queued.append(pid)
         return {"queued": pid, "waits_for": "a DRE approver", "change": item["summary"]}

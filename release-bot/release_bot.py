@@ -340,6 +340,14 @@ def is_operator(author: str) -> bool:
     return is_person(author) and ("*" in OPERATORS or author in OPERATORS)
 
 
+def may_instruct(m: dict[str, Any]) -> bool:
+    """Is message `m` an instruction: an operator's, or an approver's "approve A3" / "reject A3" (ACT),
+    which goes to the approval handler even when its author isn't an operator."""
+    author = str(m.get("author", ""))
+    return is_operator(author) or (ACT and is_person(author) and author in APPROVERS
+                                   and act.parse_approval(str(m.get("text", ""))) is not None)
+
+
 def mentions_me(message: dict[str, Any]) -> bool:
     return EXPECTED_MEMBER in (message.get("mentions") or [])
 
@@ -727,7 +735,7 @@ class Bot:
         closes = weekly.closes_at(dt.date.fromisoformat(w["week"]))
         count = 0
         for m in (m for m in people if m.get("id") not in done):
-            operator = is_operator(str(m.get("author", ""))) and mentions_me(m)
+            operator = may_instruct(m) and mentions_me(m)
             if operators_only and not operator:
                 continue  # requests are closed: only DRE's instructions are taken
             if not wants_answer(m):
@@ -831,7 +839,7 @@ class Bot:
         closed = bool(w.get("closed"))
         return any(m.get("replyTo") == w["root"] and not m.get("deleted")
                    and is_person(m.get("author", "")) and m.get("id") not in done
-                   and (is_operator(str(m.get("author", ""))) and mentions_me(m) if closed else wants_answer(m))
+                   and (may_instruct(m) and mentions_me(m) if closed else wants_answer(m))
                    for m in thread)
 
     # ---- the base release (release.py) and DRE's instructions (think.py) ----
@@ -2130,7 +2138,7 @@ class Bot:
                 # A DRE operator's mention is an instruction; it is worked out only
                 # if reply() decides to answer, so a repeat costs no AI call.
                 instruct: Callable[[], str] | None = None
-                if is_operator(str(r.get("author", ""))):
+                if may_instruct(r):
                     instruct = functools.partial(self.instruction, r, self.state.setdefault("weekly", {}))
                 if self.reply(r, instruct):
                     handled.append(r.get("id", "?"))

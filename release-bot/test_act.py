@@ -210,6 +210,33 @@ class ActTest(unittest.TestCase):
             self.assertTrue(failed, args)
         self.assertEqual(self.ran, [])
 
+    def test_dre_takes_no_files(self) -> None:
+        for args in (["registry", "--output", "state.json"], ["registry", "--output=/var/lib/release-bot/state.json"],
+                     ["governance", "propose", "motion", "/var/run/release-bot-key/identity.pem"],
+                     ["get", "-o", "x"], ["get", "~/x"], ["get", ".."], ["get", "--cordoned-features-file", "x"]):
+            out, failed = self.actor().run("dre", {"args": args})
+            self.assertTrue(failed, args)
+        self.assertEqual(self.ran, [])
+        with mock.patch("os.path.exists", return_value=True):
+            out, failed = self.actor().run("dre", {"args": ["get", "--forum-post-link", "https://forum.dfinity.org/t/1"]})
+        self.assertFalse(failed, out)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_the_approver_sees_the_whole_call(self) -> None:
+        a = self.actor()
+        body = {"conf": {"plan": "x" * 600}, "dag_run_id": "r"}
+        out, failed = a.run("airflow", {"method": "POST", "path": f"/dags/{DAG}/dagRuns", "body": body})
+        self.assertFalse(failed, out)
+        self.assertIn("x" * 600, self.state["act"]["pending"]["A1"]["summary"])  # not cut
+        out, failed = a.run("airflow", {"method": "POST", "path": f"/dags/{DAG}/dagRuns",
+                                        "body": {"conf": {"plan": "x" * 3000}}})
+        self.assertTrue(failed)
+        self.assertIn("too long", out)
+        with mock.patch("os.path.exists", return_value=True):
+            a.run("dre", {"args": ["subnet", "replace", "--id", "a b"], "submit": True})
+        self.assertIn('dre ["subnet", "replace", "--id", "a b"]', a.queued_text())  # each argument's bounds
+        self.assertEqual(sorted(self.state["act"]["pending"]), ["A1", "A2"])  # the refused one took no id
+
     def test_only_approvers_approve(self) -> None:
         self.actor().run("airflow", {"method": "PATCH", "path": f"/dags/{DAG}", "body": {"is_paused": True}})
         a = self.actor()
@@ -300,6 +327,12 @@ class BotActTest(BotHarness):
         self.assertEqual(len(self.requests), asked)
         self.assertEqual(self.af.calls[0][:2], ("POST", f"/dags/{DAG}/clearTaskInstances"))
         self.assertIn(f"{APPROVER} approved A1", bot.state["unjournaled"])
+
+    def test_an_approver_who_is_not_an_operator_still_approves(self) -> None:
+        with mock.patch.object(release_bot, "OPERATORS", frozenset({OPERATOR})):
+            self.assertTrue(release_bot.may_instruct({"author": APPROVER, "text": "@Release Agent approve A1"}))
+            self.assertFalse(release_bot.may_instruct({"author": APPROVER, "text": "@Release Agent pause the dag"}))
+            self.assertTrue(release_bot.may_instruct({"author": OPERATOR, "text": "anything"}))
 
     def test_without_act_the_tools_are_not_offered(self) -> None:
         with mock.patch.object(release_bot, "ACT", False):
