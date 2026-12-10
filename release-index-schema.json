@@ -93,6 +93,10 @@
         },
         "name": {
           "type": "string"
+        },
+        "commit": {
+          "type": "string",
+          "description": "Optional commit to start computing the list of changes from, instead of the commit of the referenced version.  Use it when the referenced version's commit is not an ancestor of this version, e.g. after the IC repository history was rewritten; set it to the rewritten equivalent of the referenced version's commit.  The release notes still name the referenced version as the base."
         }
       },
       "required": [

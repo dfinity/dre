@@ -13,6 +13,7 @@ class ChangelogBase(BaseModel):
 
     rc_name: str
     name: str
+    commit: Optional[str] = None
 
 
 class ChangelogBaseForVariants(BaseModel):

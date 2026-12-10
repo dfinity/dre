@@ -706,6 +706,7 @@ class Reconciler:
                         )
                         self.ic_repo.push_release_tags(v.rc)
                         self.ic_repo.fetch()
+                        changes_since_commit: str | None = None
                         if v.changelog_base and getattr(v.changelog_base, v.os_kind):
                             cbase = getattr(v.changelog_base, v.os_kind)
                             try:
@@ -719,6 +720,7 @@ class Reconciler:
                                 )
                                 raise
                             base_release_tag = version_name(cbase.rc_name, cbase.name)
+                            changes_since_commit = cbase.commit
                         else:
                             base_release_commit, base_release_tag = find_base_release(
                                 self.ic_repo, index, release_commit
@@ -729,6 +731,7 @@ class Reconciler:
                             base_release_tag,
                             base_release_commit,
                             v.os_kind,
+                            changes_since_commit=changes_since_commit,
                         )
 
                     revlogger.info("Preparing release notes.")

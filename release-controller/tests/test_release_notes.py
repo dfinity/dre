@@ -7,8 +7,10 @@ from release_notes_composer import (
     SecurityReleaseNotesRequest,
     get_change_description_for_commit,
     prepare_release_notes,
+    release_notes_markdown,
 )
 from tests.fixtures import ic_repo as ic_repo
+from unittest.mock import MagicMock
 
 
 def test_get_change_description_for_commit(ic_repo: GitRepo) -> None:
@@ -404,3 +406,44 @@ To see a full list of commits added since last release, compare the revisions on
     )
     assert "accordance" in res, f"No security caveat present in {res}"
     assert "Release Notes for" in res, f"No Release Notes headline present in {res}"
+
+
+def test_release_notes_markdown_changes_since_commit() -> None:
+    """The base release stays the one named in the notes, while the merge base
+    is computed from changes_since_commit (e.g. the base release's equivalent
+    after a rewrite of the IC repository history, where the base release
+    commit itself shares no history with the release commit)."""
+    base_commit = "d3a3e2bbf45554f2bd8164b877df31f9ff758740"
+    rewritten_base_commit = "f7c49e4ac7341134213d6a9551efa99f2ef848b7"
+    release_commit = "eeddfb48044b577262ce5582cd3956a98f9fa219"
+    ic_repo = MagicMock(spec=GitRepo)
+    ic_repo.merge_base.return_value = rewritten_base_commit
+
+    notes = release_notes_markdown(
+        ic_repo,
+        "release-2026-12-03_11-52-base",
+        base_commit,
+        "release-2026-12-10_10-40-base",
+        release_commit,
+        GUESTOS,
+        {},
+        changes_since_commit=rewritten_base_commit,
+    )
+
+    ic_repo.merge_base.assert_called_once_with(rewritten_base_commit, release_commit)
+    assert (
+        f"This release is based on changes since [release-2026-12-03_11-52-base](https://dashboard.internetcomputer.org/release/{base_commit}) (`{base_commit}`)."
+        in notes
+    )
+    assert "This release diverges from the latest release." not in notes
+
+
+def test_ordinary_release_notes_request_changes_since_commit_default() -> None:
+    request = OrdinaryReleaseNotesRequest(
+        "release-b", "b" * 40, "release-a", "a" * 40, GUESTOS
+    )
+    assert request.changes_since_commit == "a" * 40
+    request = OrdinaryReleaseNotesRequest(
+        "release-b", "b" * 40, "release-a", "a" * 40, GUESTOS, "c" * 40
+    )
+    assert request.changes_since_commit == "c" * 40
