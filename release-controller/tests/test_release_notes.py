@@ -435,7 +435,42 @@ def test_release_notes_markdown_changes_since_commit() -> None:
         f"This release is based on changes since [release-2026-12-03_11-52-base](https://dashboard.internetcomputer.org/release/{base_commit}) (`{base_commit}`)."
         in notes
     )
+    assert (
+        f"https://github.com/dfinity/ic/compare/{rewritten_base_commit}...release-2026-12-10_10-40-base"
+        in notes
+    )
+    assert "compare/release-2026-12-03_11-52-base" not in notes
     assert "This release diverges from the latest release." not in notes
+
+
+def test_prepare_release_notes_changes_since_commit() -> None:
+    """prepare_release_notes computes the changes from changes_since_commit,
+    not from the base release commit, while naming the base release."""
+    base_commit = "d3a3e2bbf45554f2bd8164b877df31f9ff758740"
+    rewritten_base_commit = "f7c49e4ac7341134213d6a9551efa99f2ef848b7"
+    release_commit = "eeddfb48044b577262ce5582cd3956a98f9fa219"
+    ic_repo = MagicMock(spec=GitRepo)
+    ic_repo.get_commits_info.return_value = []
+    ic_repo.merge_base.return_value = rewritten_base_commit
+
+    notes = prepare_release_notes(
+        OrdinaryReleaseNotesRequest(
+            "release-2026-12-10_10-40-base",
+            release_commit,
+            "release-2026-12-03_11-52-base",
+            base_commit,
+            GUESTOS,
+            changes_since_commit=rewritten_base_commit,
+        ),
+        ic_repo,
+        MagicMock(),
+    )
+
+    ic_repo.get_commits_info.assert_called_once_with(
+        "%h", rewritten_base_commit, release_commit
+    )
+    ic_repo.merge_base.assert_called_once_with(rewritten_base_commit, release_commit)
+    assert f"(`{base_commit}`)" in notes
 
 
 def test_ordinary_release_notes_request_changes_since_commit_default() -> None:
