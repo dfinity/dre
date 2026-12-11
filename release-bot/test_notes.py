@@ -474,10 +474,6 @@ class BotNotesTest(unittest.TestCase):
         self.assertIn("I merge them", bot.next_steps(no_root))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class WeekRcTest(unittest.TestCase):
     WEEK = dt.date(2026, 12, 3)
 
@@ -498,3 +494,7 @@ class WeekRcTest(unittest.TestCase):
     def test_else_the_recorded_one(self) -> None:
         for rc in (NEXT_WEEK, "rc--2026-12-03_03-27-enable-heap-limits", "rc--2026-11-26_03-20"):
             self.assertEqual(release.week_rc(listing(rc), self.WEEK, [RC], RC), RC, rc)
+
+
+if __name__ == "__main__":
+    unittest.main()
