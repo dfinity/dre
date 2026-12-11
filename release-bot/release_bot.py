@@ -1525,9 +1525,20 @@ class Bot:
         index = release.read_index(self.github, "main")[0]
         # The RC DRE registered may be a later cut of the same day than the one
         # the question named, and the base step (which follows re-cuts) may be off.
-        cut = self.github.rc_branches(dt.date.fromisoformat(w["week"]))
-        candidates = sorted({c for c in cut if release.PLAIN_RC_RE.match(c)} | {rc})
-        rc = next((c for c in candidates if release.registered(index, c)), rc)
+        # Or DRE dropped Thursday's and registered a cut from later in the week.
+        week = dt.date.fromisoformat(w["week"])
+        cut = [c for c in self.github.rc_branches(week) if release.PLAIN_RC_RE.match(c)]
+        rc = release.week_rc(index, week, cut, rc)
+        if rc != w["rc"] and (release.rc_day(rc) or week) > week:
+            # A later cut is the week's release now: the thread, the status and
+            # the AI's lookups follow it from here on.
+            old = w["rc"]
+            w["rcSwitchedFrom"] = old
+            w["rc"] = rc
+            # The base record was about the old one; the new one is listed by definition.
+            w["base"] = {"listed": True, "cut": [rc]}
+            say_once("rc", rc, f"{old} isn't in release-index.yaml, and DRE registered {rc}, cut later "
+                     "this week, so I'm following it now: its release notes PRs are the ones I merge.")
         versions = notes.week_versions(index, rc)
         if not versions:
             save()

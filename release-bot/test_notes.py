@@ -38,6 +38,20 @@ LISTED = INDEX.replace("releases:\n", f"""releases:
 """, 1)
 
 
+LATER = "rc--2026-12-04_03-25"  # cut Friday, after DRE dropped Thursday's
+NEXT_WEEK = "rc--2026-12-10_03-25"
+
+
+def listing(rc: str) -> str:
+    """The index with `rc` (base TIP) as the newest release, and not this week's Thursday cut."""
+    return INDEX.replace("releases:\n", f"""releases:
+  - rc_name: {rc}
+    versions:
+      - name: base
+        version: {TIP}
+""", 1)
+
+
 def notes_pr(number: int, version: str, os_kind: str, author: str = notes.AUTHOR,
              title: str | None = None) -> dict[str, Any]:
     return {"number": number, "html_url": f"https://github.com/dfinity/dre/pull/{number}",
@@ -201,6 +215,34 @@ class BotNotesTest(unittest.TestCase):
         self.assertEqual(self.merges(gh)[-1], "repos/dfinity/dre/pulls/2304/merge")
         self.assertEqual(len(self.posts(fake3)), 1)
         self.assertIn("all of this week's are merged", bot3.facts(bot3.state["weekly"]))
+
+    def test_a_later_cut_of_the_week_is_followed(self) -> None:
+        gh = gh_for(run(), index=listing(LATER), token="t")
+        gh.responses[PULLS_OPEN] = []
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, fake = self.bot(FRI_10, gh)
+        bot.turn()
+        self.assertEqual(self.merges(gh), ["repos/dfinity/dre/pulls/2301/merge"])
+        posts = self.posts(fake)
+        self.assertIn(f"{RC} isn't in release-index.yaml, and DRE registered {LATER}", posts[0])
+        self.assertIn(f"I merged the GuestOS release notes for {TIP[:8]}", posts[1])
+        w = json.loads((self.dir / "state.json").read_text())["weekly"]
+        self.assertEqual((w["rc"], w["rcSwitchedFrom"]), (LATER, RC))
+        self.assertEqual(w["base"], {"listed": True, "cut": [LATER]})
+        self.assertIn(f"Release candidate: {LATER}", bot.facts(w))
+        # The next look says nothing more about it.
+        bot2, fake2 = self.bot(FRI_10 + dt.timedelta(minutes=11), gh)
+        bot2.turn()
+        self.assertEqual(self.posts(fake2), [])
+
+    def test_next_weeks_cut_is_not_this_weeks(self) -> None:
+        gh = gh_for(run(), index=listing(NEXT_WEEK), token="t")
+        gh.responses[PULLS_OPEN] = []
+        add_pr(gh, notes_pr(2301, TIP, "GuestOS"))
+        bot, fake = self.bot(FRI_10, gh)
+        self.assertIn(f"Release notes: {RC} isn't in release-index.yaml on main yet", bot.turn())
+        self.assertEqual(self.merges(gh), [])
+        self.assertEqual(json.loads((self.dir / "state.json").read_text())["weekly"]["rc"], RC)
 
     def test_a_failing_check_is_said_once_and_not_merged(self) -> None:
         gh = self.gh()
@@ -430,6 +472,28 @@ class BotNotesTest(unittest.TestCase):
             self.assertNotIn("cutoff", text)
         self.assertIn("Base: waits for this week's release candidate.", bot.facts(recovered))
         self.assertIn("I merge them", bot.next_steps(no_root))
+
+
+class WeekRcTest(unittest.TestCase):
+    WEEK = dt.date(2026, 12, 3)
+
+    def test_thursdays_listed_cut_wins(self) -> None:
+        index = listing(LATER).replace("releases:\n", f"releases:\n  - rc_name: {RC}\n    versions: []\n", 1)
+        self.assertEqual(release.week_rc(index, self.WEEK, [RC], RC), RC)
+
+    def test_a_same_day_recut_wins_over_a_later_day(self) -> None:
+        recut = "rc--2026-12-03_09-00"
+        index = listing(LATER).replace("releases:\n", f"releases:\n  - rc_name: {recut}\n    versions: []\n", 1)
+        self.assertEqual(release.week_rc(index, self.WEEK, [RC, recut], RC), recut)
+
+    def test_else_the_newest_later_cut_of_the_week(self) -> None:
+        index = listing("rc--2026-12-05_03-00").replace(
+            "releases:\n", f"releases:\n  - rc_name: {LATER}\n    versions: []\n", 1)
+        self.assertEqual(release.week_rc(index, self.WEEK, [RC], RC), "rc--2026-12-05_03-00")
+
+    def test_else_the_recorded_one(self) -> None:
+        for rc in (NEXT_WEEK, "rc--2026-12-03_03-27-enable-heap-limits", "rc--2026-11-26_03-20"):
+            self.assertEqual(release.week_rc(listing(rc), self.WEEK, [RC], RC), RC, rc)
 
 
 if __name__ == "__main__":

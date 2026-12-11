@@ -428,15 +428,16 @@ class Lookups:
 
         DRE may cut another the same day and register that one; the bot's own
         record can still name the morning's (with the base step off, say). So:
-        the first of the day's cuts that the index lists, else the recorded one.
+        the first of the day's cuts that the index lists, else a later cut of
+        the week that it lists (release.week_rc), else the recorded one.
         """
         if not self.rc:
             raise ValueError("there's no release candidate for this week yet")
-        cuts: set[str] = set()
-        if DATE_RE.match(self.week):
-            day = dt.date.fromisoformat(self.week)
-            cuts = {c for c in self.github.rc_branches(day) if release.PLAIN_RC_RE.match(c)}
-        return next((c for c in sorted(cuts | {self.rc}) if release.registered(index_text, c)), self.rc)
+        if not DATE_RE.match(self.week):
+            return self.rc
+        day = dt.date.fromisoformat(self.week)
+        cuts = [c for c in self.github.rc_branches(day) if release.PLAIN_RC_RE.match(c)]
+        return release.week_rc(index_text, day, cuts, self.rc)
 
     def week_rc(self, args: dict[str, Any], index_text: str) -> str:
         """The release candidate the AI named, else this week's registered one."""

@@ -14,6 +14,7 @@ access. Without one, the bot only says when base is ready.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import re
 from dataclasses import dataclass
 
@@ -92,6 +93,31 @@ def listed_rc(gh: GitHub, rcs: list[str]) -> str | None:
 def registered(index_text: str, rc: str) -> bool:
     """Is `rc` already listed in release-index.yaml?"""
     return rc in RC_NAME_RE.findall(index_text)
+
+
+def rc_day(rc: str) -> dt.date | None:
+    """The day a plain release candidate was cut (rc--YYYY-MM-DD_HH-MM), else None."""
+    if not PLAIN_RC_RE.match(rc):
+        return None
+    try:
+        return dt.date.fromisoformat(rc[4:14])
+    except ValueError:
+        return None
+
+
+def week_rc(index_text: str, week: dt.date, cuts: list[str], rc: str) -> str:
+    """The week's release candidate as release-index.yaml lists it.
+
+    The first of Thursday's cuts (and `rc`, the one the bot recorded) that the
+    index lists. Else the newest one the index lists that was cut later that
+    week: DRE may drop Thursday's and register a later cut instead. Else `rc`.
+    """
+    listed = RC_NAME_RE.findall(index_text)
+    first = next((c for c in sorted(set(cuts) | {rc}) if c in listed), None)
+    if first:
+        return first
+    later = [c for c in listed if (d := rc_day(c)) and week < d < week + dt.timedelta(days=7)]
+    return max(later) if later else rc
 
 
 def with_base(index_text: str, rc: str, sha: str) -> str:
