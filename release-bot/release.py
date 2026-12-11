@@ -120,6 +120,34 @@ def week_rc(index_text: str, week: dt.date, cuts: list[str], rc: str) -> str:
     return max(later) if later else rc
 
 
+BUILD_NAME_RE = re.compile(r"^      - name: ([a-z0-9-]{1,41})\s*$")
+BUILD_VERSION_RE = re.compile(r"^        version: ([0-9a-f]{40})\s*$")
+
+
+def week_builds(index_text: str, rc: str) -> list[tuple[str, str]]:
+    """(name, commit) of each version release-index.yaml lists under `rc`, base first. Empty if it isn't listed."""
+    builds: list[tuple[str, str]] = []
+    inside, name = False, ""
+    for line in index_text.splitlines():
+        if line.startswith("  - rc_name:"):
+            inside = line.split(":", 1)[1].strip() == rc
+            name = ""
+            continue
+        if inside and line and not line.startswith(" "):
+            break  # the next top-level key
+        if not inside:
+            continue
+        m = BUILD_NAME_RE.match(line)
+        if m:
+            name = m.group(1)
+            continue
+        m = BUILD_VERSION_RE.match(line)
+        if m and name:
+            builds.append((name, m.group(1)))
+            name = ""
+    return builds
+
+
 def with_base(index_text: str, rc: str, sha: str) -> str:
     """release-index.yaml with `rc`'s base version added at the top of `releases:`.
 

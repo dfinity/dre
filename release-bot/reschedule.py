@@ -100,6 +100,24 @@ def apply(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]], moves: 
     return out
 
 
+def pin(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]], wanted: dict[str, str]
+        ) -> tuple[dict[int, tuple[dt.datetime, list[tuple[str, str]]]], list[tuple[str, int, str, str]]]:
+    """The batches with each subnet of `wanted` (subnet id -> git revision) set to that revision, and the
+    changes made: (subnet id, batch, old revision, new revision). Subnets already on it, or not in a batch
+    still to come, are left as they are (the caller tells which)."""
+    out: dict[int, tuple[dt.datetime, list[tuple[str, str]]]] = {}
+    changes: list[tuple[str, int, str, str]] = []
+    for n, (when, subnets) in batches.items():
+        row = []
+        for sid, rev in subnets:
+            new = wanted.get(sid, rev)
+            if new != rev:
+                changes.append((sid, n, rev, new))
+            row.append((sid, new))
+        out[n] = (when, row)
+    return out, changes
+
+
 def plan(batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]], now: dt.datetime) -> dict[str, Any]:
     """The rollout plan for these batches, as the new run will read it at `now`: each batch keeps its
     number and time, and each subnet its revision."""

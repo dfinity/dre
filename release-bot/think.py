@@ -34,6 +34,11 @@ ACTIONS = {
                   "from their batch, or adding a subnet the plan doesn't have (a new subnet). Give `subnets` (ids "
                   "or 5-letter prefixes) and the target `batch` number, from the rollouts lookup. The bot replaces "
                   "the rollout's Airflow run with one whose plan has the change; DRE still votes on every proposal",
+    "pin": "set which GuestOS version the named subnets get in the rollout of this week's release candidate: "
+           "give `subnets` (ids or 5-letter prefixes) and `version`, a build name release-index.yaml lists under "
+           "this week's release candidate (base, or a feature build like prefer-post-quantum) or its full commit. "
+           "The others keep base. The bot applies it to that rollout's plan once it runs (Sunday's plan starts "
+           "it), or right away if it already runs; pinning to base undoes a pin",
     "none": "just answer: a question, or a change none of the other actions makes. Then say plainly that you "
             "can't do it, and who can (usually DRE)",
 }
@@ -42,6 +47,7 @@ MAX_RULE_CHARS = 200
 MAX_REPLY_CHARS = 700
 MAX_UPGRADE_SUBNETS = 3  # subnets one message may ask to reschedule
 MAX_BATCHES = 30  # a rollout's batches (dre-airflow's MAX_BATCHES)
+VERSION_ARG_RE = re.compile(r"^[a-z0-9-]{1,41}\Z")  # a build name, or a full commit (40 hex)
 SUBNET_ARG_RE = re.compile(r"^[a-z0-9]{5}(-[a-z0-9]{5}){0,9}(-[a-z0-9]{3})?\Z")
 # Earlier messages of the thread given to the AI with a mention in it: how many, how long each.
 MAX_THREAD_MESSAGES = 8
@@ -61,7 +67,7 @@ A DRE operator wrote to you. Pick ONE action from this list:
 {actions}
 
 Answer with only a JSON object, no other text:
-{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for reschedule>"], "batch": <target batch number, for reschedule>, "reply": "<your answer to them>"}}
+{{"action": "<one of the names above>", "rule": "<the instruction, for add_rule>", "rule_number": <for remove_rule>, "subnets": ["<subnet id or 5-letter prefix, for reschedule>"], "batch": <target batch number, for reschedule>, "version": "<build name or commit, for pin>", "reply": "<your answer to them>"}}
 
 {REQUESTS}
 
@@ -101,8 +107,10 @@ ANSWER_TOOL: dict[str, Any] = {
             "rule": {"type": "string", "description": "the instruction, for add_rule"},
             "rule_number": {"type": "integer", "description": "for remove_rule"},
             "subnets": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_UPGRADE_SUBNETS,
-                        "description": "for reschedule: subnet ids or their 5-letter prefixes"},
+                        "description": "for reschedule and pin: subnet ids or their 5-letter prefixes"},
             "batch": {"type": "integer", "description": "for reschedule: the batch number to put them in"},
+            "version": {"type": "string", "description": "for pin: the build name (base, prefer-post-quantum, ...) "
+                        "or full commit, from this week's release candidate in release-index.yaml"},
             "reply": {"type": "string", "description": "what they read"},
         },
     },
@@ -354,12 +362,18 @@ def parse_choice(data: Any) -> dict[str, Any]:
         if not isinstance(n, int) or isinstance(n, bool):
             return {"action": "none", "reply": ""}
         out["rule_number"] = n
-    if action == "reschedule":
+    if action in ("reschedule", "pin"):
         raw = data.get("subnets")
         names = [str(x).strip().lower() for x in raw] if isinstance(raw, list) else []
         if not names or len(names) > MAX_UPGRADE_SUBNETS or not all(SUBNET_ARG_RE.match(n) for n in names):
             return {"action": "none", "reply": ""}
         out["subnets"] = list(dict.fromkeys(names))
+    if action == "pin":
+        version = str(data.get("version", "")).strip().lower()
+        if not VERSION_ARG_RE.match(version):
+            return {"action": "none", "reply": ""}
+        out["version"] = version
+    if action == "reschedule":
         batch = data.get("batch")
         if not isinstance(batch, int) or isinstance(batch, bool) or not 1 <= batch <= MAX_BATCHES:
             return {"action": "none", "reply": ""}

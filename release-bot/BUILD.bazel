@@ -93,6 +93,15 @@ py_test(
 )
 
 py_test(
+    name = "pin_test",
+    srcs = ["test_pin.py", "test_reschedule.py", "test_pause.py", "test_rollouts.py", "test_base.py",
+            "test_release_bot.py", "test_weekly.py"],
+    main = "test_pin.py",
+    tags = ["typecheck"],
+    deps = [":release_bot_lib"],
+)
+
+py_test(
     name = "watch_test",
     srcs = ["test_watch.py", "test_lookups.py", "test_notes.py", "test_base.py", "test_release_bot.py", "test_weekly.py"],
     main = "test_watch.py",
