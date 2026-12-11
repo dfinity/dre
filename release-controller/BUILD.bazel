@@ -278,7 +278,7 @@ large_tests = ["tests/test_commit_annotator.py"]
 large_tests_deps = ["commit-annotator"]
 
 small_tests = glob(["tests/test_*.py"], exclude=large_tests + medium_tests + integration_tests)
-small_tests_deps = ["feature_builds", "forum", "publish_notes", "release_index", "release_index_loader", "dryrun", "git_repo"] + [
+small_tests_deps = ["commit-annotator", "feature_builds", "forum", "publish_notes", "release_index", "release_index_loader", "dryrun", "git_repo"] + [
     requirement("httpretty"),
     requirement("requests"),
     requirement("types-requests"),

@@ -304,6 +304,54 @@ def annotate_commits_of_branch(
         COMMITS_BEHIND.labels(branch).set(0)
 
 
+class BranchesNotAnnotated(Exception):
+    """Some branches could not be annotated this cycle; the others were."""
+
+    def __init__(self, failed: list[str]):
+        super().__init__("Could not annotate: " + ", ".join(failed))
+        self.failed = failed
+
+
+def annotate_branches(
+    annotator: GitRepoAnnotator,
+    unannotated_commits_by_ref: dict[str, dict[OsKind, list[str]]],
+    watchdog: Watchdog,
+    push_annotations: bool,
+) -> list[str]:
+    """
+    Annotate the planned commits of every branch, in order.
+
+    A branch that fails (say, an abandoned release candidate with a commit
+    Bazel cannot analyse) is logged and skipped, so it does not hold up the
+    branches after it.  Returns the "<branch> (<OS kind>)" pairs that failed.
+    """
+    logger = _LOGGER.getChild("annotator")
+    # Make a little cache for this loop's run, saving time not invoking
+    # the annotation for a simgle commit twice.  Git history of different
+    # branches often shares commits in both branches.
+    annotated_commits: dict[OsKind, set[str]] = {k: set() for k in OS_KINDS}
+    failed: list[str] = []
+    for b, kinds_and_commits in unannotated_commits_by_ref.items():
+        # Remove any commits already annotated so as to not waste time,
+        # but preserve the ordering since that seems (to me) to matter.
+        for kind, outstanding_commits_by_kind in kinds_and_commits.items():
+            tbd = [c for c in outstanding_commits_by_kind if c not in annotated_commits[kind]]
+            try:
+                annotate_commits_of_branch(annotator, b, tbd, kind, watchdog, push_annotations)
+            except Exception:
+                logger.exception(
+                    "Failed to annotate the %s commits of %s.  Going on with the other branches.",
+                    kind,
+                    b,
+                )
+                failed.append(f"{b} ({kind})")
+                watchdog.report_healthy()
+                continue
+            # Remember these were annotated, avoid wasting time next loop.
+            annotated_commits[kind].update(tbd)
+    return failed
+
+
 class APIHandler(http.server.BaseHTTPRequestHandler):
     server: "APIServer"
 
@@ -578,24 +626,14 @@ def main() -> None:
                     unannotated_commits_by_ref[b] = outstanding_commits
                     for k, v in commits_to_annotate.items():
                         v.update(outstanding_commits[k])
-                # Make a little cache for this loop's run, saving time not invoking
-                # the annotation for a simgle commit twice.  Git history of different
-                # branches often shares commits in both branches.
-                annotated_commits: dict[OsKind, set[str]] = {k: set() for k in OS_KINDS}
-                for b, kinds_and_commits in unannotated_commits_by_ref.items():
-                    # Remove any commits already annotated so as to not waste time,
-                    # but preserve the ordering since that seems (to me) to matter.
-                    for kind, outstanding_commits_by_kind in kinds_and_commits.items():
-                        tbd = [
-                            c
-                            for c in outstanding_commits_by_kind
-                            if c not in annotated_commits[kind]
-                        ]
-                        annotate_commits_of_branch(
-                            annotator, b, tbd, kind, watchdog, opts.push_annotations
-                        )
-                        # Remember these were annotated, avoid wasting time next loop.
-                        annotated_commits[kind].update(tbd)
+                failed = annotate_branches(
+                    annotator,
+                    unannotated_commits_by_ref,
+                    watchdog,
+                    opts.push_annotations,
+                )
+                if failed:
+                    raise BranchesNotAnnotated(failed)
 
                 and_now = time.time()
                 LAST_CYCLE_SUCCESS_TIMESTAMP_SECONDS.set(int(and_now))
