@@ -24,6 +24,16 @@ ignored_proposals:
   - 144042 # GuestOS base 2c2c7c99bd526d8c3da51df32aeeb977e852292d election FAILED: its auto-computed retire list included 7360f8f35bda2e4754bb7f2258d6852feec268e8, which was still in use at execution time (it was not deployed to any subnet, so the Prometheus-based active-version query did not see it), so the registry invariant rejected unelecting it. 
   - 144043 # GuestOS base 2c2c7c99bd526d8c3da51df32aeeb977e852292d election FAILED: its auto-computed retire list included 7360f8f35bda2e4754bb7f2258d6852feec268e8, which was still in use at execution time (it was not deployed to any subnet, so the Prometheus-based active-version query did not see it), so the registry invariant rejected unelecting it. 
 releases:
+  - rc_name: rc--2026-12-11_03-25
+    versions:
+      - name: base
+        version: 9d7a33f0c51d4e5a6d2cc6832e20944fd85abc24
+      - name: prefer-post-quantum
+        version: 7a4b215330c455badfad2721089dc71363babffa
+        changelog_base:
+          GuestOS:
+            rc_name: rc--2026-12-11_03-25
+            name: base
   - rc_name: rc--2026-12-03_11-52
     versions:
       - name: base
