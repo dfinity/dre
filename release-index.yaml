@@ -28,6 +28,15 @@ releases:
     versions:
       - name: base
         version: 9d7a33f0c51d4e5a6d2cc6832e20944fd85abc24
+        changelog_base:
+          GuestOS:
+            rc_name: rc--2026-12-03_11-52
+            name: base
+            commit: f7c49e4ac7341134213d6a9551efa99f2ef848b7
+          HostOS:
+            rc_name: rc--2026-12-03_11-52
+            name: base
+            commit: f7c49e4ac7341134213d6a9551efa99f2ef848b7
       - name: prefer-post-quantum
         version: 7a4b215330c455badfad2721089dc71363babffa
         changelog_base:
