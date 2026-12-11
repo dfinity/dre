@@ -40,7 +40,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, cast
+from typing import Any, Callable, Iterable, Iterator, cast
 
 import act
 import airflow
@@ -169,6 +169,13 @@ RESCHEDULE_CLEAR = dt.timedelta(minutes=15)
 RESCHEDULE_TIMEOUT = dt.timedelta(minutes=20)
 # Runs started to apply pinned versions (Bot.pin) that may fail to take before the bot gives up and asks DRE.
 PIN_TRIES = 2
+# How a pin ended (Bot.pin_turn), as said in status facts.
+PIN_OUTCOMES = {
+    "applied": "applied: the rollout's plan has it",
+    "absent": "not applied: the subnet isn't in the rollout's plan",
+    "started": "not applied: its batch had already started, so it stays on the version planned",
+    "gave_up": "not applied: I gave up after the runs that didn't take; DRE has to set it in Airflow",
+}
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -1679,9 +1686,10 @@ class Bot:
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
                      f"GitHub token to open PRs: {'yes' if self.github.token else 'no'}.")
         pins = self.state.get("pins") or {}
-        for sid, p in sorted((pins.get("subnets") or {}).items() if pins.get("rc") == w.get("rc") else []):
-            lines.append(f"Pinned for the rollout of {pins.get('rc')}: {sid[:5]} gets {p.get('name')} "
-                         f"({str(p.get('version'))[:8]}); {'settled' if p.get('done') else 'not applied yet'}.")
+        this_week = pins.get("week") == w.get("week") or pins.get("rc") == w.get("rc")
+        for sid, p in sorted((pins.get("subnets") or {}).items() if this_week else []):
+            lines.append(f"Pinned for the rollout of {pins.get('rc')}: {sid[:5]} to {p.get('name')} "
+                         f"({str(p.get('version'))[:8]}); {PIN_OUTCOMES.get(p.get('outcome', ''), 'not applied yet')}.")
         lines.append(f"Next: {self.next_steps(w)}")
         return "\n".join(lines)
 
@@ -2082,6 +2090,7 @@ class Bot:
         pins = dict(self.state.get("pins") or {})
         if pins.get("rc") != rc:
             pins = {"rc": rc, "base": base, "subnets": {}, "tries": 0}
+        pins["week"] = w["week"]
         subnets = dict(pins.get("subnets") or {})
         root = str(m.get("replyTo") or m.get("id") or "")
         for sid in ids:
@@ -2108,7 +2117,7 @@ class Bot:
         """
         pins = dict(self.state.get("pins") or {})
         subnets = {sid: dict(p) for sid, p in (pins.get("subnets") or {}).items()}
-        todo = {sid: p for sid, p in subnets.items() if not p.get("done")}
+        todo = {sid: p for sid, p in subnets.items() if not (p.get("outcome") or p.get("done"))}
         if not todo:
             return ""
         if (self.state.get("reschedule") or {}).get("phase") == "checking":
@@ -2119,11 +2128,19 @@ class Bot:
         now = self.now()
         rc, base = str(pins.get("rc")), str(pins.get("base"))
         data = rollouts.fetch(self.opener)
-        going = [r for r in rollouts.in_progress(data, now)
-                 if str((r.get("conf") or {}).get("git_revision", "")) == base]
-        if not going:
+        listed = [r for r in rollouts.in_progress(data, now)
+                  if str((r.get("conf") or {}).get("git_revision", "")) == base]
+        if not listed:
             return f"waiting for the rollout of {rc}"
-        r = max(going, key=lambda x: rollouts.when(x.get("dispatch_time")) or now)
+        # The dashboard can still list a run that's been stopped or cancelled (a replacement that didn't
+        # take): only a run Airflow says is running counts, and never a choice between two.
+        af = airflow.Airflow(*creds, open_=self.airflow_open)
+        going = [r for r in listed if af.dag_run(str(r["name"])).get("state") == "running"]
+        if not going:
+            return f"waiting for the rollout of {rc} to run in Airflow"
+        if len(going) > 1:
+            return f"waiting: {len(going)} runs of the rollout of {rc} are running, so I won't pick one"
+        r = going[0]
         if not rollouts.batches(r) or r.get("state") == "preparing":
             return f"waiting for the plan of the rollout of {rc}"
 
@@ -2132,11 +2149,15 @@ class Bot:
             self.state["pins"] = pins
             self.save_state()
 
-        def settle(sid: str, text: str) -> None:
-            subnets[sid] = {**subnets[sid], "done": True}
+        def settle(sid: str, outcome: str, text: str) -> None:
+            subnets[sid] = {**subnets[sid], "outcome": outcome}
             save()  # recorded before it's said: never said twice
             if text:
                 self.post(text, reply_to=str(subnets[sid].get("root", "")))
+
+        def roots(sids: Iterable[str]) -> list[str]:
+            """The threads the pins of `sids` were asked in, each once, in order."""
+            return list(dict.fromkeys(str(subnets[sid].get("root", "")) for sid in sids))
 
         try:
             left = reschedule.remaining(r)
@@ -2147,33 +2168,45 @@ class Bot:
             label = f"{sid[:5]} to {p.get('name')} ({str(p.get('version'))[:8]})"
             found = rollouts.in_plan(r, sid)
             if not found:
-                settle(sid, f"I didn't pin {label}: it isn't in the plan of the rollout of {rc}. DRE can add it "
+                settle(sid, "absent", f"I didn't pin {label}: it isn't in the plan of the rollout of {rc}. "
+                                      "DRE can add it "
                             "(or ask me to put it in a batch), then ask me to pin it again.")
                 continue
             n, sub = found[0]
             current = str(sub.get("git_revision") or (r.get("conf") or {}).get("git_revision", ""))
             if current == p["version"]:
-                settle(sid, "")  # already planned so: nothing to do or say
+                settle(sid, "applied", "")  # planned so: done, and said by reschedule_turn
                 continue
             if n not in left:
-                settle(sid, f"I didn't pin {label}: its batch {n} of the rollout of {rc} has already started, on "
+                settle(sid, "started", f"I didn't pin {label}: its batch {n} of the rollout of {rc} has "
+                                       "already started, on "
                             f"{current[:8]}.")
                 continue
             wanted[sid] = str(p["version"])
         if not wanted:
             return "settled"
         if int(pins.get("tries", 0)) >= PIN_TRIES:
+            threads = roots(wanted)
             for sid in wanted:
-                settle(sid, "")
-            first = next(iter(wanted))
+                settle(sid, "gave_up", "")
             grid = f"{airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid"
-            self.post(f"I couldn't set the pinned versions in the rollout of {rc} after {PIN_TRIES} tries, so I've "
-                      f"stopped trying. DRE please set them in Airflow ({grid}).",
-                      reply_to=str(subnets[first].get("root", "")))
+            for root in threads:
+                mine = ", ".join(f"{sid[:5]} to {subnets[sid].get('name')}" for sid in wanted
+                                 if str(subnets[sid].get("root", "")) == root)
+                self.post(f"I couldn't set the pinned versions in the rollout of {rc} ({mine}) after {PIN_TRIES} "
+                          f"tries, so I've stopped trying. DRE please set them in Airflow ({grid}).", reply_to=root)
             return "given up"
         soonest = min(when for when, _ in left.values())
         if soonest - now < RESCHEDULE_CLEAR:
             return "waiting: the next batch starts too soon to swap the run"
+        names = ", ".join(f"{sid[:5]} to {subnets[sid].get('name')}" for sid in wanted)
+        # Checked again now, not only when asked: the instructions may have changed since, or say when.
+        allowed, why = self.rules_allow(f"change the rollout {r['name']} in progress by pinning {names}, by "
+                                        "replacing its Airflow run, as operators asked in #eng-release",
+                                        dict(self.state.get("weekly") or {}), pins)
+        if not allowed:
+            save()  # keeps the check for the hour
+            return f"waiting: DRE's standing instructions don't allow it now ({why[:120]})"
         new_batches, changes = reschedule.pin(left, wanted)
         try:
             plan = reschedule.plan(new_batches, now)
@@ -2181,7 +2214,8 @@ class Bot:
             return f"can't plan it ({exc})"
         what = "pinning " + ", ".join(f"{sid[:5]} to {subnets[sid].get('name')} ({new[:8]}, batch {n})"
                                       for sid, n, _, new in changes)
-        root = str(subnets[next(iter(wanted))].get("root", ""))
+        threads = roots(wanted)
+        root = threads[0]
         new_run = f"{r['name']}_rescheduled_at_{now:%Y-%m-%d_%H-%M}"
         by_hand = f"DRE can set it in Airflow ({airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid)."
         started, instead = self.replace_run(creds, r, new_run, new_batches, plan, what, root, by_hand)
@@ -2189,10 +2223,12 @@ class Bot:
             return f"waiting ({instead[:120]})"  # paused, or the run isn't running: try again later
         pins["tries"] = int(pins.get("tries", 0)) + 1
         save()
-        self.post(instead or (f"Applying the pins to the rollout of {rc}: {what}. I started {new_run} with the "
-                              f"updated plan; once Airflow shows it planned right, I stop {r['name']} and the new "
-                              f"run carries on. I'll confirm here: {airflow.run_page(airflow.SUBNETS_DAG, new_run)}"),
-                  reply_to=root)
+        text = instead or (f"Applying the pins to the rollout of {rc}: {what}. I started {new_run} with the "
+                           f"updated plan; once Airflow shows it planned right, I stop {r['name']} and the new "
+                           f"run carries on. I'll confirm here: {airflow.run_page(airflow.SUBNETS_DAG, new_run)}")
+        self.post(text, reply_to=root)
+        for other in threads[1:]:  # reschedule_turn says how it ends in the first thread
+            self.post(f"{text} (The outcome is said in the thread of the first request.)", reply_to=other)
         return f"started {new_run}"
 
     def replace_run(self, creds: tuple[str, str], r: dict[str, Any], new_run: str,

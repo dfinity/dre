@@ -108,11 +108,12 @@ class BotPinTest(RescheduleHarness):
         self.assertEqual(self.airflow.runs[OLD]["state"], "failed")
         self.assertIn("Done: pinning pae4o to prefer-post-quantum (7a4b2153, batch 7).", self.posts(fake2)[0])
         self.rollouts = [view]
+        self.airflow.runs[NEW]["state"] = "running"  # Airflow has started it
         bot3, fake3 = self.bot()
         bot3.turn()
-        self.assertTrue(self.state()["pins"]["subnets"][PAE4O]["done"])
+        self.assertEqual(self.state()["pins"]["subnets"][PAE4O]["outcome"], "applied")
         self.assertEqual(self.posts(fake3), [])
-        self.assertIn("pae4o gets prefer-post-quantum (7a4b2153); settled", bot3.facts(dict(WEEK)))
+        self.assertIn("pae4o to prefer-post-quantum (7a4b2153); applied", bot3.facts(dict(WEEK)))
 
     def test_a_pin_waits_for_the_rollout_of_its_release_candidate(self) -> None:
         self.rollouts = [this_week(conf={"git_revision": "b" * 40, "plan": "...", "simulate": False})]
@@ -169,6 +170,62 @@ class BotPinTest(RescheduleHarness):
         self.assertIn("Pins: given up.", bot.turn())
         self.assertIn("after 2 tries, so I've stopped trying. DRE please set them in Airflow", self.posts(fake)[0])
         self.assertNotIn(NEW, self.airflow.runs)
+
+    def test_a_run_airflow_no_longer_runs_is_not_used(self) -> None:
+        # A cancelled replacement the dashboard still lists: its plan has the pin, but nothing is settled.
+        self.ask_pin("prefer-post-quantum", "pae4o")
+        view = this_week(NEW, dispatch_time="2026-12-08T15:00:30Z")
+        view["batches"]["7"] = batch("2026-12-09T07:00:00Z", sub(PAE4O, rev=FEAT), sub(CSYJ4))
+        self.rollouts = [view]
+        self.airflow.runs[NEW] = {"state": "failed", "conf": {}}
+        self.airflow.runs[OLD]["state"] = "failed"
+        bot, fake = self.bot()
+        self.assertIn(f"Pins: waiting for the rollout of {RC} to run in Airflow.", bot.turn())
+        self.assertNotIn("outcome", self.state()["pins"]["subnets"][PAE4O])
+        self.assertEqual(self.posts(fake), [])
+
+    def test_two_running_rollouts_are_left_alone(self) -> None:
+        self.ask_pin("prefer-post-quantum", "pae4o")
+        self.rollouts = [this_week(), this_week(NEW, dispatch_time="2026-12-08T15:00:30Z")]
+        self.airflow.runs[NEW] = {"state": "running", "conf": {}}
+        bot, fake = self.bot()
+        self.assertIn("Pins: waiting: 2 runs of the rollout", bot.turn())
+        self.assertEqual(self.state()["pins"]["tries"], 0)
+        self.assertEqual(self.posts(fake), [])
+
+    def test_standing_instructions_are_checked_again_before_applying(self) -> None:
+        self.ask_pin("prefer-post-quantum", "pae4o")
+        bot, fake = self.bot()
+        bot.rules_allow = lambda *_a: (False, "no rollout changes on Tuesdays")  # type: ignore[method-assign]
+        self.assertIn("Pins: waiting: DRE's standing instructions don't allow it now (no rollout changes", bot.turn())
+        self.assertNotIn(NEW, self.airflow.runs)
+        self.assertEqual(self.state()["pins"]["tries"], 0)
+        self.assertEqual(self.posts(fake), [])
+
+    def test_each_thread_hears_how_its_pins_ended(self) -> None:
+        self.ask_pin("prefer-post-quantum", "pae4o")
+        bot, _ = self.bot()
+        bot.pin({"action": "pin", "subnets": ["csyj4"], "version": "prefer-post-quantum"},
+                {"id": "MSG-20", "replyTo": "MSG-12", "author": "M-8000343"}, dict(WEEK))
+        bot.save_state()
+        st = self.state()
+        st["pins"]["tries"] = 2
+        (self.dir / "state.json").write_text(json.dumps(st))
+        bot2, fake = self.bot()
+        self.assertIn("Pins: given up.", bot2.turn())
+        posts = self.posts(fake)
+        self.assertEqual(len(posts), 2)
+        self.assertIn('"MSG-1", vec {}', posts[0])
+        self.assertIn("pae4o to prefer-post-quantum", posts[0])
+        self.assertIn('"MSG-12", vec {}', posts[1])
+        self.assertIn("csyj4 to prefer-post-quantum", posts[1])
+        self.assertIn("not applied: I gave up", bot2.facts(dict(WEEK)))
+
+    def test_pins_stay_in_the_facts_when_a_later_cut_is_followed(self) -> None:
+        self.ask_pin("prefer-post-quantum", "pae4o")
+        bot, _ = self.bot()
+        self.assertIn("pae4o to prefer-post-quantum (7a4b2153); not applied yet",
+                      bot.facts({**WEEK, "rc": "rc--2026-12-03_00-00"}))
 
 
 if __name__ == "__main__":
