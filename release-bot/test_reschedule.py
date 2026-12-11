@@ -214,7 +214,9 @@ class FakeAirflow:
         return io.BytesIO(json.dumps({"dag_run_id": run_id, **self.runs[run_id]}).encode())
 
 
-class BotRescheduleTest(unittest.TestCase):
+class RescheduleHarness(unittest.TestCase):
+    """Tuesday afternoon with this week's rollout in progress: fake Airflow, dashboard and replica metrics."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
@@ -278,6 +280,8 @@ class BotRescheduleTest(unittest.TestCase):
     def posts(fake: FakeCanisters) -> list[str]:
         return [args for _, m, args in fake.calls if m == "postMessage"]
 
+
+class BotRescheduleTest(RescheduleHarness):
     def test_adding_qj5wi_to_batch_7_replaces_the_run_once_its_plan_checks_out(self) -> None:
         text = self.ask("qj5wi")
         self.assertIn(f"Changing this week's rollout: qj5wi added to batch 7. I started {NEW} with the plan from "

@@ -110,6 +110,12 @@ The bot won't:
 
 DRE still votes on every proposal.
 
+#### Pinning subnets to a build
+
+An operator can also ask which build of the week's release candidate some subnets get: "next week roll out base, but pae4o gets prefer-post-quantum". The AI names the subnets and the build (`pin`, with a build name release-index.yaml lists under the week's release candidate, or its commit); the code checks that the build is one of that release candidate's in release-index.yaml on main, refuses the NNS subnet, uzr34 and pzp6e, asks DRE's standing instructions, and keeps the pin in its state. Pinning to `base` undoes a pin.
+
+The rollout of that release candidate doesn't exist until Sunday's plan starts it, so the bot applies pins at the end of each turn once a rollout of the release candidate's base is running and its plan is out: it sets each pinned subnet's `git_revision` in the batches still to come and replaces the run as above (same checks, same swap or cancel, said in the thread the pin was asked in). A pinned subnet that isn't in the plan, or whose batch has started, is said once and left. A paused rollout waits; after 2 runs that didn't take, the bot stops and asks DRE to set it in Airflow. The rollout waits for each version's election proposal as usual (`waiting_for_election`).
+
 ## Open tools (off by default)
 
 The actions below cover what was foreseen; everything else used to end in "DRE has to do it by hand" (taking an RC out of `release-index.yaml` to use the next day's cut, re-running an Airflow task, a feature build). With `RELEASE_BOT_ACT=1` the AI also gets general tools over the systems DRE runs the release with (`act.py`), and the code keeps the limits:
@@ -145,6 +151,7 @@ Mentions from the Open Team members listed in `RELEASE_BOT_OPERATORS` are instru
 | `add_rule` / `remove_rule` | keeps up to 10 standing instructions; before each automatic step, the AI checks them against the facts, and anything unclear is a no |
 | `check_prs` | the weekly PR check |
 | `reschedule` | puts the named subnets in another batch of the rollout in progress, or adds new ones, by replacing its run (above) |
+| `pin` | keeps which build of the week's release candidate the named subnets get, and sets it in that rollout's plan once it runs (above) |
 | `none` | a short answer; for a change none of the actions makes, it says so plainly and who can make it |
 
 A mention written as a reply in a thread comes with the thread: the AI gets the earlier messages (the last 8, each cut to 400 characters, with their authors' member ids), quoted as data like the mention, so "@Release Agent check this" under someone's request means that request. Messages after the mention, and deleted ones, are left out.
@@ -190,7 +197,7 @@ Environment variables:
 | `RELEASE_BOT_ROLLOUT_DASHBOARD` | the dashboard's in-cluster `/api/v1/rollouts` | where the rollouts are read |
 | `RELEASE_BOT_PAUSE` | `0` | `1` pauses the rollout on a new page alert on a subnet it upgraded (needs the credentials file) |
 | `RELEASE_BOT_WATCH` | `0` | `1` reads every person's message in `#eng-release` and replies or reacts where the AI says it helps (never acts) |
-| `RELEASE_BOT_RESCHEDULE` | `0` | `1` lets operators change the rollout in progress: move subnets between batches or add new ones (needs the credentials file) |
+| `RELEASE_BOT_RESCHEDULE` | `0` | `1` lets operators change the rollout in progress: move subnets between batches or add new ones, and pin subnets to a build of the week's release candidate (needs the credentials file) |
 | `RELEASE_BOT_AIRFLOW_CREDENTIALS_FILE` | `/var/run/release-bot-airflow/credentials` | Airflow login: `user:password`, two lines, `username=`/`password=` lines, or JSON |
 | `RELEASE_BOT_AIRFLOW_URL` | `https://airflow.dm1-dre1.dfinity.network` | Airflow's webserver |
 | `RELEASE_BOT_VICTORIA` | `victoria.mainnet`'s query API | IC mainnet's metrics and alerts |

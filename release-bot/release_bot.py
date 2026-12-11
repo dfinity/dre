@@ -40,7 +40,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, cast
+from typing import Any, Callable, Iterable, Iterator, cast
 
 import act
 import airflow
@@ -167,6 +167,15 @@ ACT_TURN_BUDGET_S = 540
 RESCHEDULE_CLEAR = dt.timedelta(minutes=15)
 # A new run whose plan hasn't checked out after this long is cancelled; the old run goes on.
 RESCHEDULE_TIMEOUT = dt.timedelta(minutes=20)
+# Runs started to apply pinned versions (Bot.pin) that may fail to take before the bot gives up and asks DRE.
+PIN_TRIES = 2
+# How a pin ended (Bot.pin_turn), as said in status facts.
+PIN_OUTCOMES = {
+    "applied": "applied: the rollout's plan has it",
+    "absent": "not applied: the subnet isn't in the rollout's plan",
+    "started": "not applied: its batch had already started, so it stays on the version planned",
+    "gave_up": "not applied: I gave up after the runs that didn't take; DRE has to set it in Airflow",
+}
 # Open Messaging's outgoing webhook as a wake-up call (hook.py): set when the
 # hook's signing secret is mounted. Without it the bot only polls.
 PAUSED = "paused"  # Bot.refusal while the agent is paused in Open Agents: not trouble
@@ -1676,6 +1685,11 @@ class Bot:
                      f"({weekly.CLOSE_HOUR_UTC:02d}:00 UTC).")
         lines.append(f"Automatic base step: {'on' if BASE else 'off'}; "
                      f"GitHub token to open PRs: {'yes' if self.github.token else 'no'}.")
+        pins = self.state.get("pins") or {}
+        this_week = pins.get("week") == w.get("week") or pins.get("rc") == w.get("rc")
+        for sid, p in sorted((pins.get("subnets") or {}).items() if this_week else []):
+            lines.append(f"Pinned for the rollout of {pins.get('rc')}: {sid[:5]} to {p.get('name')} "
+                         f"({str(p.get('version'))[:8]}); {PIN_OUTCOMES.get(p.get('outcome', ''), 'not applied yet')}.")
         lines.append(f"Next: {self.next_steps(w)}")
         return "\n".join(lines)
 
@@ -1909,6 +1923,8 @@ class Bot:
             return weekly.answer_text(text, rc, self.github)
         if action == "reschedule":
             return self.reschedule(choice, m, w)
+        if action == "pin":
+            return self.pin(choice, m, w)
         return choice.get("reply") or ("I'm not sure what you'd like me to do. I can report status, add or "
                                        "hold base, check PRs, move or add subnets in the rollout, "
                                        "or keep a standing instruction.")
@@ -2006,19 +2022,237 @@ class Bot:
         if not allowed:
             return f"DRE's standing instructions don't allow that now: {why}"
         new_run = f"{r['name']}_rescheduled_at_{now:%Y-%m-%d_%H-%M}"
+        _started, said_instead = self.replace_run(creds, r, new_run, new_batches, plan, what,
+                                                 str(m.get("replyTo") or m.get("id") or ""), by_hand)
+        if said_instead:
+            return said_instead
+        first = min(new_batches)
+        said.insert(0, (f"Changing this week's rollout: {what}. I started {new_run} with the plan from batch {first} "
+                        f"on ({rollouts.short(new_batches[first][0])}); once Airflow shows it planned right, I stop "
+                        f"{r['name']} and the new run carries on. DRE still votes on every proposal. I'll confirm here: "
+                        f"{airflow.run_page(airflow.SUBNETS_DAG, new_run)}"))
+        return " ".join(said)
+
+    def pin(self, choice: dict[str, Any], m: dict[str, Any], w: dict[str, Any]) -> str:
+        """Remember which GuestOS version subnets get in the rollout of this week's release candidate.
+
+        The version must be one of that release candidate's builds in release-index.yaml on main. pin_turn
+        applies it to the rollout's plan once it runs, by replacing its run as reschedule does. Never the NNS
+        subnet, uzr34 or pzp6e, and only if DRE's standing instructions allow it.
+        """
+        grid = f"{airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid"
+        by_hand = f"DRE can set a subnet's version in the rollout's plan in Airflow ({grid})."
+        if not RESCHEDULE:
+            return f"Changing the rollout is switched off for me (RELEASE_BOT_RESCHEDULE). {by_hand}"
+        rc = str(w.get("rc") or "")
+        if not rc or not w.get("week"):
+            return "There's no release candidate for this week yet, so there's no version to pin."
+        index = release.read_index(self.github, "main")[0]
+        week = dt.date.fromisoformat(w["week"])
+        cuts = [c for c in self.github.rc_branches(week) if release.PLAIN_RC_RE.match(c)]
+        rc = release.week_rc(index, week, cuts, rc)
+        builds = release.week_builds(index, rc)
+        if not builds:
+            return f"{rc} isn't in release-index.yaml on main yet, so there's no version of it to pin."
+        listed = ", ".join(f"{n} ({v[:8]})" for n, v in builds)
+        found = [(n, v) for n, v in builds if choice["version"] in (n, v)]
+        if not found:
+            return f"{choice['version']} isn't one of {rc}'s builds in release-index.yaml ({listed})."
+        name, version = found[0]
+        base = builds[0][1]
+        look = lookups.Lookups(self.github, opener=self.opener, now=self.now)
+        ids: list[str] = []
+        said: list[str] = []
+        for asked in choice["subnets"]:
+            if asked[:5] in reschedule.PROTECTED:
+                said.append(reschedule.PROTECTED[asked[:5]])
+                continue
+            try:
+                matches = look.mainnet_subnets(asked)
+            except (lookups.LookupFailed, ValueError) as exc:
+                said.append(f"I couldn't look {asked} up ({exc}).")
+                continue
+            if len(matches) != 1:
+                said.append(f"{asked} matches more than one subnet; please give more of its id." if matches
+                            else f"I can't find a subnet {asked} on IC mainnet.")
+                continue
+            if matches[0][:5] in reschedule.PROTECTED:
+                said.append(reschedule.PROTECTED[matches[0][:5]])
+                continue
+            ids.append(matches[0])
+        if not ids:
+            return " ".join(said) or "There's nothing to pin."
+        names = ", ".join(sid[:5] for sid in ids)
+        allowed, why = self.rules_allow(f"pin {names} to {name} ({version[:8]}) in the rollout of {rc}, as an "
+                                        "operator asked in #eng-release", w, {})
+        if not allowed:
+            return f"DRE's standing instructions don't allow that now: {why}"
+        pins = dict(self.state.get("pins") or {})
+        if pins.get("rc") != rc:
+            pins = {"rc": rc, "base": base, "subnets": {}, "tries": 0}
+        pins["week"] = w["week"]
+        subnets = dict(pins.get("subnets") or {})
+        root = str(m.get("replyTo") or m.get("id") or "")
+        for sid in ids:
+            subnets[sid] = {"version": version, "name": name, "by": str(m.get("author", "")),
+                            "at": self.now().isoformat(), "root": root}
+        pins["subnets"] = subnets
+        pins["tries"] = 0  # a new ask gets fresh tries
+        self.state["pins"] = pins
+        self.save_state()
+        what = f"{names} {'goes back to' if version == base else 'gets'} {name} ({version[:8]})"
+        said.insert(0, (f"Noted: in the rollout of {rc}, {what}; the other subnets keep base. I set it in the "
+                        "rollout's plan once it runs (Sunday's plan starts it at 18:00 UTC), or within minutes if it "
+                        "runs already, and say here when it's done. DRE still votes on every proposal, and a version "
+                        "is only rolled out once its election proposal is adopted."))
+        return " ".join(said)
+
+    def pin_turn(self) -> str:
+        """Apply the pins (Bot.pin) to the rollout of their release candidate once it runs and its plan is out.
+
+        Sets each pinned subnet's revision in the batches still to come, by replacing the run as reschedule
+        does (reschedule_turn checks the new run and swaps it in, or cancels it). A pinned subnet that isn't
+        in the plan, or whose batch has started, is said once and left. Gives up after PIN_TRIES runs that
+        didn't take, and says so. Returns the journal note.
+        """
+        pins = dict(self.state.get("pins") or {})
+        subnets = {sid: dict(p) for sid, p in (pins.get("subnets") or {}).items()}
+        todo = {sid: p for sid, p in subnets.items() if not (p.get("outcome") or p.get("done"))}
+        if not todo:
+            return ""
+        if (self.state.get("reschedule") or {}).get("phase") == "checking":
+            return "waiting for the rollout change under way"
+        creds = airflow.read_credentials()
+        if creds is None:
+            return "waiting for Airflow access"
+        now = self.now()
+        rc, base = str(pins.get("rc")), str(pins.get("base"))
+        data = rollouts.fetch(self.opener)
+        listed = [r for r in rollouts.in_progress(data, now)
+                  if str((r.get("conf") or {}).get("git_revision", "")) == base]
+        if not listed:
+            return f"waiting for the rollout of {rc}"
+        # The dashboard can still list a run that's been stopped or cancelled (a replacement that didn't
+        # take): only a run Airflow says is running counts, and never a choice between two.
+        af = airflow.Airflow(*creds, open_=self.airflow_open)
+        going = [r for r in listed if af.dag_run(str(r["name"])).get("state") == "running"]
+        if not going:
+            return f"waiting for the rollout of {rc} to run in Airflow"
+        if len(going) > 1:
+            return f"waiting: {len(going)} runs of the rollout of {rc} are running, so I won't pick one"
+        r = going[0]
+        if not rollouts.batches(r) or r.get("state") == "preparing":
+            return f"waiting for the plan of the rollout of {rc}"
+
+        def save() -> None:
+            pins["subnets"] = subnets
+            self.state["pins"] = pins
+            self.save_state()
+
+        def settle(sid: str, outcome: str, text: str) -> None:
+            subnets[sid] = {**subnets[sid], "outcome": outcome}
+            save()  # recorded before it's said: never said twice
+            if text:
+                self.post(text, reply_to=str(subnets[sid].get("root", "")))
+
+        def roots(sids: Iterable[str]) -> list[str]:
+            """The threads the pins of `sids` were asked in, each once, in order."""
+            return list(dict.fromkeys(str(subnets[sid].get("root", "")) for sid in sids))
+
+        try:
+            left = reschedule.remaining(r)
+        except reschedule.Refused:
+            return "waiting for the batch being upgraded"
+        wanted: dict[str, str] = {}
+        for sid, p in todo.items():
+            label = f"{sid[:5]} to {p.get('name')} ({str(p.get('version'))[:8]})"
+            found = rollouts.in_plan(r, sid)
+            if not found:
+                settle(sid, "absent", f"I didn't pin {label}: it isn't in the plan of the rollout of {rc}. "
+                                      "DRE can add it "
+                            "(or ask me to put it in a batch), then ask me to pin it again.")
+                continue
+            n, sub = found[0]
+            current = str(sub.get("git_revision") or (r.get("conf") or {}).get("git_revision", ""))
+            if current == p["version"]:
+                settle(sid, "applied", "")  # planned so: done, and said by reschedule_turn
+                continue
+            if n not in left:
+                settle(sid, "started", f"I didn't pin {label}: its batch {n} of the rollout of {rc} has "
+                                       "already started, on "
+                            f"{current[:8]}.")
+                continue
+            wanted[sid] = str(p["version"])
+        if not wanted:
+            return "settled"
+        if int(pins.get("tries", 0)) >= PIN_TRIES:
+            threads = roots(wanted)
+            for sid in wanted:
+                settle(sid, "gave_up", "")
+            grid = f"{airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid"
+            for root in threads:
+                mine = ", ".join(f"{sid[:5]} to {subnets[sid].get('name')}" for sid in wanted
+                                 if str(subnets[sid].get("root", "")) == root)
+                self.post(f"I couldn't set the pinned versions in the rollout of {rc} ({mine}) after {PIN_TRIES} "
+                          f"tries, so I've stopped trying. DRE please set them in Airflow ({grid}).", reply_to=root)
+            return "given up"
+        soonest = min(when for when, _ in left.values())
+        if soonest - now < RESCHEDULE_CLEAR:
+            return "waiting: the next batch starts too soon to swap the run"
+        names = ", ".join(f"{sid[:5]} to {subnets[sid].get('name')}" for sid in wanted)
+        # Checked again now, not only when asked: the instructions may have changed since, or say when.
+        allowed, why = self.rules_allow(f"change the rollout {r['name']} in progress by pinning {names}, by "
+                                        "replacing its Airflow run, as operators asked in #eng-release",
+                                        dict(self.state.get("weekly") or {}), pins)
+        if not allowed:
+            save()  # keeps the check for the hour
+            return f"waiting: DRE's standing instructions don't allow it now ({why[:120]})"
+        new_batches, changes = reschedule.pin(left, wanted)
+        try:
+            plan = reschedule.plan(new_batches, now)
+        except reschedule.Refused as exc:
+            return f"can't plan it ({exc})"
+        what = "pinning " + ", ".join(f"{sid[:5]} to {subnets[sid].get('name')} ({new[:8]}, batch {n})"
+                                      for sid, n, _, new in changes)
+        threads = roots(wanted)
+        root = threads[0]
+        new_run = f"{r['name']}_rescheduled_at_{now:%Y-%m-%d_%H-%M}"
+        by_hand = f"DRE can set it in Airflow ({airflow.BASE}/dags/{airflow.SUBNETS_DAG}/grid)."
+        started, instead = self.replace_run(creds, r, new_run, new_batches, plan, what, root, by_hand)
+        if not started:
+            return f"waiting ({instead[:120]})"  # paused, or the run isn't running: try again later
+        pins["tries"] = int(pins.get("tries", 0)) + 1
+        save()
+        text = instead or (f"Applying the pins to the rollout of {rc}: {what}. I started {new_run} with the "
+                           f"updated plan; once Airflow shows it planned right, I stop {r['name']} and the new "
+                           f"run carries on. I'll confirm here: {airflow.run_page(airflow.SUBNETS_DAG, new_run)}")
+        self.post(text, reply_to=root)
+        for other in threads[1:]:  # reschedule_turn says how it ends in the first thread
+            self.post(f"{text} (The outcome is said in the thread of the first request.)", reply_to=other)
+        return f"started {new_run}"
+
+    def replace_run(self, creds: tuple[str, str], r: dict[str, Any], new_run: str,
+                    new_batches: dict[int, tuple[dt.datetime, list[tuple[str, str]]]], plan: dict[str, Any],
+                    what: str, root: str, by_hand: str) -> tuple[bool, str]:
+        """Start `new_run` of the rollout DAG with `plan` and `r`'s other params, for reschedule_turn to
+        check and swap in. Returns (started, what to say instead of the usual): (True, "") once started;
+        (True, text) when the start gave an error but the run may exist (reschedule_turn checks it);
+        (False, why not) otherwise, for people."""
+        now = self.now()
         try:
             af = airflow.Airflow(*creds, open_=self.airflow_open)
             if af.dag(airflow.SUBNETS_DAG).get("is_paused"):
-                return f"The rollout is paused in Airflow, so I won't change it until DRE resumes it. {by_hand}"
+                return False, f"The rollout is paused in Airflow, so I won't change it until DRE resumes it. {by_hand}"
             old = af.dag_run(str(r["name"]))
             if old.get("state") != "running":
-                return f"The rollout's Airflow run is {old.get('state')}, not running, so I won't change it. {by_hand}"
+                return False, (f"The rollout's Airflow run is {old.get('state')}, not running, so I won't change "
+                               f"it. {by_hand}")
             conf = dict(old.get("conf") or {})
             conf["plan"] = reschedule.plan_text(plan)
             # Recorded before the run starts: a crash after it never leaves a second one unwatched.
             self.state["reschedule"] = {"phase": "checking", "old": str(r["name"]), "new": new_run, "what": what,
                                         "expected": reschedule.expected(new_batches), "at": now.isoformat(),
-                                        "root": str(m.get("replyTo") or m.get("id") or "")}
+                                        "root": root}
             self.save_state()
             af.trigger(new_run, conf, airflow.SUBNETS_DAG)
         except airflow.AirflowError as exc:
@@ -2031,16 +2265,12 @@ class Bot:
                 except airflow.AirflowError:
                     exists = True  # can't tell: keep checking; cancelling a run that isn't there is harmless
                 if exists:
-                    return (f"Starting the new rollout run gave an error ({exc}), but it may have started: I'm "
-                            f"checking it ({airflow.run_page(airflow.SUBNETS_DAG, new_run)}) and will say here how it ends.")
+                    return True, (f"Starting the new rollout run gave an error ({exc}), but it may have started: "
+                                  f"I'm checking it ({airflow.run_page(airflow.SUBNETS_DAG, new_run)}) and will say "
+                                  "here how it ends.")
                 self.state["reschedule"] = {**self.state["reschedule"], "phase": "failed"}
-            return f"I couldn't change the rollout in Airflow ({exc}); it goes on as it was. {by_hand}"
-        first = min(new_batches)
-        said.insert(0, (f"Changing this week's rollout: {what}. I started {new_run} with the plan from batch {first} "
-                        f"on ({rollouts.short(new_batches[first][0])}); once Airflow shows it planned right, I stop "
-                        f"{r['name']} and the new run carries on. DRE still votes on every proposal. I'll confirm here: "
-                        f"{airflow.run_page(airflow.SUBNETS_DAG, new_run)}"))
-        return " ".join(said)
+            return False, f"I couldn't change the rollout in Airflow ({exc}); it goes on as it was. {by_hand}"
+        return True, ""
 
     def reschedule_turn(self) -> str:
         """Finish a rollout change: once the new run's schedule checks out, stop the old run; if it doesn't
@@ -2195,6 +2425,14 @@ class Bot:
             except (airflow.AirflowError, rollouts.Unavailable, CallError) as exc:
                 self.log(f"Rollout change not checked: {str(exc)[:300]}")
                 reschedule_note = f"not checked this turn ({journal_reason(exc)})"
+        # Pinned versions for the week's rollout: applied once it runs (pin_turn).
+        pin_note = ""
+        if RESCHEDULE and REPLY and (self.state.get("pins") or {}).get("subnets"):
+            try:
+                pin_note = self.pin_turn()
+            except (airflow.AirflowError, rollouts.Unavailable, CallError) as exc:
+                self.log(f"Pins not applied: {str(exc)[:300]}")
+                pin_note = f"not applied this turn ({journal_reason(exc)})"
         ids = ", ".join(handled[:10])
         if REPLY:
             note = f"replied in thread to {len(handled)} mention(s) in {RELEASE_CHANNEL}"
@@ -2215,6 +2453,8 @@ class Bot:
             note += f" Channel: {watch_note}."
         if reschedule_note:
             note += f" Rollout change: {reschedule_note}."
+        if pin_note:
+            note += f" Pins: {pin_note}."
         if weekly_on and BASE and not hold_thread_mentions and self.replies_left <= 0:
             note += " Base release: waits for the messages still to answer."
         elif weekly_on and BASE and not hold_thread_mentions:
