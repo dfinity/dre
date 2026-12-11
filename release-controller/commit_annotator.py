@@ -269,9 +269,13 @@ def annotate_commits_of_branch(
     os_kind: OsKind,
     watchdog: Watchdog,
     push_annotations: bool,
+    annotated: typing.Optional[set[str]] = None,
 ) -> None:
     """
     Annotates the commits of a branch.
+
+    Each commit is added to `annotated`, when given, as soon as it is
+    annotated (and pushed), so a failure later in the branch keeps it.
 
     The list of commits passed to this function needs to be in newest
     to oldest order, and this function will operate on it in reverse
@@ -294,6 +298,8 @@ def annotate_commits_of_branch(
                 # by a person don't end up having to be "annotate a whole branch worth
                 # of commits" kinda work.
                 annotator.push()
+            if annotated is not None:
+                annotated.add(c)
             unannotated_commits = unannotated_commits - 1
             COMMITS_BEHIND.labels(branch).set(unannotated_commits)
             watchdog.report_healthy()
@@ -302,6 +308,60 @@ def annotate_commits_of_branch(
         )
     else:
         COMMITS_BEHIND.labels(branch).set(0)
+
+
+class BranchesNotAnnotated(Exception):
+    """Some branches could not be annotated this cycle; the others were."""
+
+    def __init__(self, failed: list[str]):
+        super().__init__("Could not annotate: " + ", ".join(failed))
+        self.failed = failed
+
+
+def annotate_branches(
+    annotator: GitRepoAnnotator,
+    unannotated_commits_by_ref: dict[str, dict[OsKind, list[str]]],
+    watchdog: Watchdog,
+    push_annotations: bool,
+) -> list[str]:
+    """
+    Annotate the planned commits of every branch, in order.
+
+    A branch that fails (say, an abandoned release candidate with a commit
+    Bazel cannot analyse) is logged and skipped, so it does not hold up the
+    branches after it.  Returns the "<branch> (<OS kind>)" pairs that failed.
+    """
+    logger = _LOGGER.getChild("annotator")
+    # Make a little cache for this loop's run, saving time not invoking
+    # the annotation for a simgle commit twice.  Git history of different
+    # branches often shares commits in both branches.
+    annotated_commits: dict[OsKind, set[str]] = {k: set() for k in OS_KINDS}
+    failed: list[str] = []
+    for b, kinds_and_commits in unannotated_commits_by_ref.items():
+        remaining = 0
+        # Remove any commits already annotated so as to not waste time,
+        # but preserve the ordering since that seems (to me) to matter.
+        for kind, outstanding_commits_by_kind in kinds_and_commits.items():
+            tbd = [c for c in outstanding_commits_by_kind if c not in annotated_commits[kind]]
+            try:
+                # Each commit is remembered as soon as it is annotated, so a
+                # later branch sharing it doesn't annotate it again.
+                annotate_commits_of_branch(
+                    annotator, b, tbd, kind, watchdog, push_annotations, annotated=annotated_commits[kind]
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to annotate the %s commits of %s.  Going on with the other branches.",
+                    kind,
+                    b,
+                )
+                failed.append(f"{b} ({kind})")
+                watchdog.report_healthy()
+            remaining += len([c for c in tbd if c not in annotated_commits[kind]])
+        # COMMITS_BEHIND is per branch, and each OS kind sets it as it goes:
+        # end with what is left across both, so a failed kind isn't hidden.
+        COMMITS_BEHIND.labels(b).set(remaining)
+    return failed
 
 
 class APIHandler(http.server.BaseHTTPRequestHandler):
@@ -578,24 +638,14 @@ def main() -> None:
                     unannotated_commits_by_ref[b] = outstanding_commits
                     for k, v in commits_to_annotate.items():
                         v.update(outstanding_commits[k])
-                # Make a little cache for this loop's run, saving time not invoking
-                # the annotation for a simgle commit twice.  Git history of different
-                # branches often shares commits in both branches.
-                annotated_commits: dict[OsKind, set[str]] = {k: set() for k in OS_KINDS}
-                for b, kinds_and_commits in unannotated_commits_by_ref.items():
-                    # Remove any commits already annotated so as to not waste time,
-                    # but preserve the ordering since that seems (to me) to matter.
-                    for kind, outstanding_commits_by_kind in kinds_and_commits.items():
-                        tbd = [
-                            c
-                            for c in outstanding_commits_by_kind
-                            if c not in annotated_commits[kind]
-                        ]
-                        annotate_commits_of_branch(
-                            annotator, b, tbd, kind, watchdog, opts.push_annotations
-                        )
-                        # Remember these were annotated, avoid wasting time next loop.
-                        annotated_commits[kind].update(tbd)
+                failed = annotate_branches(
+                    annotator,
+                    unannotated_commits_by_ref,
+                    watchdog,
+                    opts.push_annotations,
+                )
+                if failed:
+                    raise BranchesNotAnnotated(failed)
 
                 and_now = time.time()
                 LAST_CYCLE_SUCCESS_TIMESTAMP_SECONDS.set(int(and_now))
