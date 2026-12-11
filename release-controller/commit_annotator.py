@@ -269,9 +269,13 @@ def annotate_commits_of_branch(
     os_kind: OsKind,
     watchdog: Watchdog,
     push_annotations: bool,
+    annotated: typing.Optional[set[str]] = None,
 ) -> None:
     """
     Annotates the commits of a branch.
+
+    Each commit is added to `annotated`, when given, as soon as it is
+    annotated (and pushed), so a failure later in the branch keeps it.
 
     The list of commits passed to this function needs to be in newest
     to oldest order, and this function will operate on it in reverse
@@ -294,6 +298,8 @@ def annotate_commits_of_branch(
                 # by a person don't end up having to be "annotate a whole branch worth
                 # of commits" kinda work.
                 annotator.push()
+            if annotated is not None:
+                annotated.add(c)
             unannotated_commits = unannotated_commits - 1
             COMMITS_BEHIND.labels(branch).set(unannotated_commits)
             watchdog.report_healthy()
@@ -332,12 +338,17 @@ def annotate_branches(
     annotated_commits: dict[OsKind, set[str]] = {k: set() for k in OS_KINDS}
     failed: list[str] = []
     for b, kinds_and_commits in unannotated_commits_by_ref.items():
+        remaining = 0
         # Remove any commits already annotated so as to not waste time,
         # but preserve the ordering since that seems (to me) to matter.
         for kind, outstanding_commits_by_kind in kinds_and_commits.items():
             tbd = [c for c in outstanding_commits_by_kind if c not in annotated_commits[kind]]
             try:
-                annotate_commits_of_branch(annotator, b, tbd, kind, watchdog, push_annotations)
+                # Each commit is remembered as soon as it is annotated, so a
+                # later branch sharing it doesn't annotate it again.
+                annotate_commits_of_branch(
+                    annotator, b, tbd, kind, watchdog, push_annotations, annotated=annotated_commits[kind]
+                )
             except Exception:
                 logger.exception(
                     "Failed to annotate the %s commits of %s.  Going on with the other branches.",
@@ -346,9 +357,10 @@ def annotate_branches(
                 )
                 failed.append(f"{b} ({kind})")
                 watchdog.report_healthy()
-                continue
-            # Remember these were annotated, avoid wasting time next loop.
-            annotated_commits[kind].update(tbd)
+            remaining += len([c for c in tbd if c not in annotated_commits[kind]])
+        # COMMITS_BEHIND is per branch, and each OS kind sets it as it goes:
+        # end with what is left across both, so a failed kind isn't hidden.
+        COMMITS_BEHIND.labels(b).set(remaining)
     return failed
 
 

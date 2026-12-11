@@ -77,6 +77,33 @@ def test_a_failed_commit_is_tried_again_by_a_later_branch_that_has_it(mocker: Mo
     assert done == []
 
 
+def test_commits_annotated_before_a_failure_are_not_annotated_again(mocker: MockerFixture) -> None:
+    done = _annotate(mocker, bad={"bad"})
+    plan: dict[str, dict[OsKind, list[str]]] = {
+        # Oldest last: "base" is annotated, then "bad" fails.
+        "rc--a": {GUESTOS: ["bad", "base"]},
+        "rc--b": {GUESTOS: ["tip", "base"]},
+    }
+
+    failed = annotate_branches(typing.cast(typing.Any, None), plan, typing.cast(typing.Any, FakeWatchdog()), False)
+
+    assert failed == ["rc--a (GuestOS)"]
+    assert done == [("base", GUESTOS), ("tip", GUESTOS)]
+
+
+def test_backlog_gauge_keeps_a_failed_kind(mocker: MockerFixture) -> None:
+    _annotate(mocker, bad={"g1"})
+    plan: dict[str, dict[OsKind, list[str]]] = {
+        "rc--gauge": {GUESTOS: ["g2", "g1"], HOSTOS: ["h1"]},
+    }
+
+    annotate_branches(typing.cast(typing.Any, None), plan, typing.cast(typing.Any, FakeWatchdog()), False)
+
+    # HostOS succeeding last must not reset the branch's backlog to zero
+    # while both GuestOS commits are still unannotated.
+    assert commit_annotator.COMMITS_BEHIND.labels("rc--gauge")._value.get() == 2
+
+
 def test_failures_are_reported_as_one_error() -> None:
     with pytest.raises(BranchesNotAnnotated, match="rc--a \\(GuestOS\\), rc--b \\(HostOS\\)"):
         raise BranchesNotAnnotated(["rc--a (GuestOS)", "rc--b (HostOS)"])
